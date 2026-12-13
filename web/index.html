@@ -1,0 +1,67 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#111214">
+<title>Music</title>
+<link rel="icon" href="/music/icon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/music/style.css">
+</head>
+<body>
+<div id="login" hidden>
+  <form id="loginForm">
+    <img src="/music/icon.svg" alt="" width="56" height="56">
+    <h1>Music</h1>
+    <p>Lossless library on the home server</p>
+    <a id="lofiIn" class="lofi" href="/hub?rd=%2Fmusic" hidden>Sign in with home-lofi</a>
+    <div id="pwBox">
+    <input id="pw" type="password" placeholder="Password" autocomplete="current-password" required>
+    <button type="submit">Sign in</button>
+    </div>
+    <div id="loginErr" class="err"></div>
+  </form>
+</div>
+
+<div id="app" hidden>
+  <header>
+    <a href="#/" class="brand"><img src="/music/icon.svg" alt="" width="26" height="26"><span>Music</span></a>
+    <input id="q" type="search" placeholder="Search songs, artists, albums" autocomplete="off">
+    <nav>
+      <a href="#/" data-tab="albums">Albums</a>
+      <a href="#/songs" data-tab="songs">Songs</a>
+      <a href="#/queue" data-tab="queue">Queue</a>
+      <a href="#/upload" data-tab="upload">Upload</a>
+    </nav>
+  </header>
+  <main id="view"></main>
+</div>
+
+<footer id="bar" hidden>
+  <div class="seek"><span id="tCur">0:00</span><input id="seek" type="range" min="0" max="1000" value="0" aria-label="Position"><span id="tDur">0:00</span></div>
+  <div class="row">
+    <div class="now">
+      <img id="nowCover" alt="">
+      <div class="nowText"><div id="nowTitle">Nothing playing</div><div id="nowSub"></div></div>
+    </div>
+    <div class="ctl">
+      <button id="bShuffle" class="sm" title="Shuffle" aria-label="Shuffle">⤮</button>
+      <button id="bPrev" title="Previous" aria-label="Previous">⏮</button>
+      <button id="bPlay" class="big" title="Play / pause" aria-label="Play or pause">▶</button>
+      <button id="bNext" title="Next" aria-label="Next">⏭</button>
+      <button id="bRepeat" class="sm" title="Repeat" aria-label="Repeat">↻</button>
+    </div>
+    <div class="side">
+      <input id="vol" type="range" min="0" max="100" value="60" aria-label="Volume">
+      <div class="out" role="group" aria-label="Play on">
+        <button id="oSpeaker" title="Play on the Stanmore through the server's 3.5 mm jack">🔊 Speaker</button>
+        <button id="oDevice" title="Play on this phone / computer (Bluetooth to the Stanmore from your phone)">📱 This device</button>
+      </div>
+    </div>
+  </div>
+</footer>
+<audio id="audio" preload="auto"></audio>
+<div id="toast"></div>
+<script src="/music/app.js"></script>
+</body>
+</html>

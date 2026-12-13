@@ -1,0 +1,21 @@
+# music (~/projects/music): lossless library + player for the server's 3.5 mm jack (Marshall Stanmore IV), on
+# loopback. Reached through home-lofi's /music rewrite. Settings in .env next to the binary.
+# Rebuild: cd ~/projects/music && ~/.local/go/bin/go build -o bin/music . && systemctl --user restart music
+[Unit]
+Description=Music (lossless library + speaker player on 127.0.0.1:8310)
+After=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+WorkingDirectory=%h/projects/music
+Environment=MUSIC_ADDR=127.0.0.1:8310 MUSIC_DATA=%h/projects/music/data
+ExecStart=%h/projects/music/bin/music
+Restart=always
+RestartSec=5
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=%h/projects/music/data /mnt/data/music
+PrivateTmp=yes
+
+[Install]
+WantedBy=default.target
