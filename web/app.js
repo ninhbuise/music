@@ -57,7 +57,7 @@ const artistOf = (t) => t.albumArtist || t.artist || 'Unknown artist'
 const akey = (name) => fold(name).trim()
 
 async function loadLibrary() {
-  const r = await api('library')
+  const [r, saved] = await Promise.all([api('library'), api('artists').catch(() => [])])
   tracks = r.tracks; scanning = r.scanning
   byId = Object.fromEntries(tracks.map((t) => [t.id, t]))
   albums = new Map(); artists = new Map()
@@ -90,11 +90,13 @@ async function loadLibrary() {
       if (ar && !own.has(ar.key) && !ar.appears.includes(a)) ar.appears.push(a)
     }
   }
+  // saved artists (artists.go): listed even with no songs yet; their spelling wins
+  for (const s of saved) { const ar = artist(s.name); ar.saved = true; ar.bio = s.bio || ''; ar.name = s.name }
   for (const ar of artists.values()) ar.albums.sort((x, y) => (y.year || 0) - (x.year || 0) || y.added - x.added)
 }
 
 const albumList = () => [...albums.values()].sort((a, b) => b.added - a.added)
-const artistList = () => [...artists.values()].filter((a) => a.tracks.length).sort((a, b) => a.name.localeCompare(b.name))
+const artistList = () => [...artists.values()].filter((a) => a.tracks.length || a.saved).sort((a, b) => a.name.localeCompare(b.name))
 const findArtist = (name) => artists.get(akey(name))
 const albumKind = (a) => a.tracks.length <= 3 ? 'Single' : a.tracks.length <= 6 ? 'EP' : 'Album'
 
@@ -204,9 +206,14 @@ function renderSide(box = $('#libList'), chips = $('#libChips')) {
 $('#libQ').addEventListener('input', () => renderSide())
 
 function viewLibrary(v) { // phones: the sidebar as a page
-  v.innerHTML = `<div class="pad"><h1 class="greet">Your Library</h1><div class="chips" id="mChips" style="padding:0 0 10px"></div><div class="liblist" id="mList" style="padding:0;overflow:visible"></div></div>`
+  v.innerHTML = `<div class="pad"><div class="sech" style="margin-top:8px"><h1 class="greet" style="margin:0">Your Library</h1><button class="btn" id="mNew">${icon('plus')}New artist</button></div><div class="chips" id="mChips" style="padding:0 0 10px"></div><div class="liblist" id="mList" style="padding:0;overflow:visible"></div></div>`
   renderSide($('#mList'), $('#mChips'))
+  $('#mNew').onclick = () => newArtist()
 }
+$('#sideAdd').onclick = (e) => showMenu(e, [
+  { label: 'New artist', icon: 'lib', fn: () => newArtist() },
+  { label: 'Upload music', icon: 'upload', fn: () => go('#/upload') },
+])
 
 // ---------- cards ----------
 const albumCard = (a, sub) => `<div class="card" data-href="${albumHref(a.id)}"><div class="cv">${coverImg(a.tracks[0].id)}<button class="hplay${playingIn(a.tracks) ? ' on' : ''}" data-play-album="${esc(a.id)}" aria-label="Play">${icon(playingIn(a.tracks) && player().playing() ? 'pause' : 'play')}</button></div><div class="t1">${esc(a.title)}</div><div class="t2">${sub ?? `${a.year ? a.year + ' • ' : ''}${esc(a.artist)}`}</div></div>`
@@ -218,6 +225,7 @@ function bindCards(v) {
 }
 const playingIn = (list) => { const c = curTrack(); return !!c && list.some((t) => t.id === c.id) }
 function playOrToggle(list, shuffle) {
+  if (!list.length) return toast('No songs yet')
   if (playingIn(list) && !shuffle) return player().toggle()
   let ids = list.map((t) => t.id)
   if (shuffle) ids = ids.sort(() => Math.random() - 0.5)
@@ -324,38 +332,43 @@ function viewAlbum(v, id) {
 // ---------- artist ----------
 function viewArtist(v, name) {
   const ar = findArtist(name)
-  if (!ar || !ar.tracks.length) { v.innerHTML = '<div class="empty"><h2>Artist not found</h2><p>They may have been renamed.</p><a class="btn white" href="#/">Home</a></div>'; return }
+  if (!ar || (!ar.tracks.length && !ar.saved)) { v.innerHTML = '<div class="empty"><h2>Artist not found</h2><p>They may have been renamed.</p><a class="btn white" href="#/">Home</a></div>'; return }
   const songs = [...ar.tracks].sort((a, b) => b.added - a.added)
   const expanded = view.more === ar.key
   v.innerHTML = `<div class="head artist" id="arHead" style="background-color:#333"><div class="info"><div class="kind">Artist</div><h1>${esc(ar.name)}</h1>
-      <div class="meta" style="color:#fff">${plural(ar.tracks.length, 'song')}<span class="dot">${plural(ar.albums.length, 'release')}</span><span class="dot">${long(ar.duration)}</span></div></div></div>
+      <div class="meta" style="color:#fff">${ar.tracks.length ? `${plural(ar.tracks.length, 'song')}<span class="dot">${plural(ar.albums.length, 'release')}</span><span class="dot">${long(ar.duration)}</span>` : 'No songs yet'}</div></div></div>
     <div class="dark" id="arDark"><div class="acts"><button class="bigplay" id="arPlay" aria-label="Play">${icon(playingIn(ar.tracks) && player().playing() ? 'pause' : 'play')}</button>
       <button class="ic sm" id="arShuf" title="Shuffle play">${icon('shuffle')}</button>
-      <button class="ic sm" id="arEdit" title="Rename / merge artist">${icon('edit')}</button>
+      <button class="ic sm" id="arEdit" title="Edit artist">${icon('edit')}</button>
       <button class="ic" id="arMore" title="More options">${icon('more')}</button></div>
-    <div class="body"><div class="sech"><h2>Songs</h2></div><div id="arList"></div>
+    <div class="body">${songs.length ? '<div class="sech"><h2>Songs</h2></div><div id="arList"></div>' : `<div class="empty" style="padding:24px 0 8px;text-align:left"><h2>No songs yet</h2><p>Upload songs for ${esc(ar.name)}, or pick them as the artist when you edit a song.</p><button class="btn white" id="arUp">${icon('upload')}Upload songs</button></div>`}
       ${songs.length > 10 ? `<button class="btn" id="arMoreSongs" style="margin-top:10px">${expanded ? 'Show less' : `See all ${songs.length}`}</button>` : ''}
       ${ar.albums.length ? `<div class="sec"><div class="sech"><h2>Discography</h2></div><div class="row">${ar.albums.map((x) => albumCard(x, `${x.year || 'Unknown year'} • ${albumKind(x)}`)).join('')}</div></div>` : ''}
       ${ar.appears.length ? `<div class="sec"><div class="sech"><h2>Appears on</h2></div><div class="row">${ar.appears.map((x) => albumCard(x)).join('')}</div></div>` : ''}
+      <div class="sec"><div class="sech"><h2>About</h2><a href="#" id="arAbout">${ar.bio ? 'Edit' : 'Add'}</a></div>${ar.bio ? `<div class="about">${esc(ar.bio)}</div>` : `<p class="dim">Nothing written about ${esc(ar.name)} yet.</p>`}</div>
     </div></div>`
   // the artist's picture (Spotify's, or one set here) as the banner; else their newest cover
-  const head = $('#arHead'), fb = cover(ar.albums[0]?.tracks[0].id || ar.tracks[0].id)
+  const head = $('#arHead'), fbId = ar.albums[0]?.tracks[0].id || ar.tracks[0]?.id, fb = fbId ? cover(fbId) : ''
   const im = new Image()
   im.onload = () => { head.style.backgroundImage = `url("${im.src}")`; tint(im.src).then((c) => { head.style.backgroundColor = c; $('#arDark').style.background = `linear-gradient(${c.replace('rgb', 'rgba').replace(')', ',.35)')}, var(--panel) 260px)` }) }
-  im.onerror = () => { if (im.src !== new URL(fb, location.href).href) im.src = fb }
+  im.onerror = () => { if (fb && im.src !== new URL(fb, location.href).href) im.src = fb }
   im.src = artistSrc(ar.name)
   bindCards(v)
-  trackList($('#arList'), expanded ? songs : songs.slice(0, 10), { cover: true, numbers: 'index' })
+  if (songs.length) trackList($('#arList'), expanded ? songs : songs.slice(0, 10), { cover: true, numbers: 'index' })
+  else $('#arUp').onclick = () => { upPreset = { artist: ar.name }; go('#/upload') }
+  $('#arAbout').onclick = (e) => { e.preventDefault(); editArtist(ar) }
   if ($('#arMoreSongs')) $('#arMoreSongs').onclick = () => { view.more = expanded ? '' : ar.key; viewArtist(v, name) }
   $('#arPlay').onclick = () => playOrToggle(songs)
   $('#arShuf').onclick = () => playOrToggle(songs, true)
   $('#arEdit').onclick = () => editArtist(ar)
   $('#arMore').onclick = (e) => showMenu(e, [
     { label: 'Add all to queue', icon: 'queue', fn: () => addList(songs.map((t) => t.id)) },
-    { label: 'Rename / merge artist', icon: 'edit', fn: () => editArtist(ar) },
+    { label: 'Edit artist (name, about, photo)', icon: 'edit', fn: () => editArtist(ar) },
     { label: 'Select songs', icon: 'edit', fn: () => { sel.mode = true; view.more = ar.key; viewArtist(v, name); toast('Tap songs to select them') } },
     { label: 'Choose artist photo', icon: 'upload', fn: () => pickPicture((f) => setArtistPicture(ar, f)) },
     { label: 'Upload songs for this artist', icon: 'plus', fn: () => { upPreset = { artist: ar.name }; go('#/upload') } },
+    !ar.tracks.length && '-',
+    !ar.tracks.length && { label: 'Remove artist', icon: 'x', danger: true, fn: async () => { try { await api('artists?name=' + encodeURIComponent(ar.name), { method: 'DELETE' }); await loadLibrary(); go('#/') } catch (e) { toast(e.message) } } },
   ])
 }
 
@@ -484,6 +497,7 @@ function dialog(title, body, onSave, { danger, saveLabel = 'Save' } = {}) {
   f.innerHTML = `<div class="dh"><h3>${esc(title)}</h3><button type="button" class="iconbtn" data-close aria-label="Close">${icon('x')}</button></div>${body}
     <div class="dfoot"><span class="grow err" id="dErr"></span><button type="button" class="btn" data-close>Cancel</button><button type="submit" class="btn ${danger ? 'danger' : 'white'}" id="dSave">${esc(saveLabel)}</button></div>`
   f.querySelectorAll('[data-close]').forEach((b) => b.onclick = () => d.close())
+  wireCombos(f)
   f.onsubmit = async (e) => {
     e.preventDefault()
     $('#dSave').disabled = true; $('#dSave').textContent = 'Saving…'
@@ -493,9 +507,86 @@ function dialog(title, body, onSave, { danger, saveLabel = 'Save' } = {}) {
   d.showModal()
   f.querySelector('input')?.focus()
 }
-const field = (name, label, value, o = {}) => `<div class="field${o.wide ? ' w' : ''}"><label for="f_${name}">${esc(label)}</label><input id="f_${name}" name="${name}" type="${o.type || 'text'}" value="${esc(value ?? '')}" placeholder="${esc(o.ph || '')}" ${o.list ? `list="${o.list}"` : ''} autocomplete="off" ${o.type === 'number' ? 'min="0" max="9999"' : ''}></div>`
-const datalists = (artist) => `<datalist id="dlArtists">${artistList().map((a) => `<option value="${esc(a.name)}">`).join('')}</datalist>
-  <datalist id="dlAlbums">${[...new Set(albumList().filter((a) => !artist || akey(a.artist) === akey(artist)).map((a) => a.title))].map((t) => `<option value="${esc(t)}">`).join('')}</datalist>`
+const field = (name, label, value, o = {}) => `<div class="field${o.wide ? ' w' : ''}"><label for="f_${name}">${esc(label)}</label>${o.type === 'textarea'
+  ? `<textarea id="f_${name}" name="${name}" rows="6" placeholder="${esc(o.ph || '')}">${esc(value ?? '')}</textarea>`
+  : `<input id="f_${name}" name="${name}" type="${o.type || 'text'}" value="${esc(value ?? '')}" placeholder="${esc(o.ph || '')}" ${o.combo ? `data-combo="${o.combo}"` : ''} autocomplete="off" ${o.type === 'number' ? 'min="0" max="9999"' : ''}>`}</div>`
+const datalists = () => ''
+
+// ---------- dropdowns: pick a saved artist / an album, or make a new one ----------
+// An input with data-combo="artist" lists the artists (with photos); "album" lists the albums of the artist
+// typed in the same form. Artists can be several ("A, B"): the list works on the last name.
+async function saveArtist(name, bio) {
+  const x = await post('artists', bio == null ? { name } : { name, bio })
+  const k = akey(x.name)
+  const ar = artists.get(k) || { key: k, name: x.name, tracks: [], albums: [], appears: [], added: 0, duration: 0 }
+  Object.assign(ar, { saved: true, name: x.name, bio: x.bio || '' }); artists.set(k, ar)
+  renderSide()
+  return ar
+}
+function wireCombos(root) {
+  root.querySelectorAll('input[data-combo]').forEach((input) => {
+    const kind = input.dataset.combo, wrap = input.parentElement
+    const box = Object.assign(document.createElement('div'), { className: 'combo', hidden: true })
+    const caret = Object.assign(document.createElement('button'), { type: 'button', className: 'caret', tabIndex: -1, innerHTML: icon('down'), title: 'Show the list' })
+    wrap.classList.add('hascombo'); wrap.append(caret, box)
+    let items = [], act = -1
+    const last = () => kind === 'artist' ? input.value.split(/,\s*/).pop().trim() : input.value.trim()
+    const options = (all) => {
+      const q = all ? '' : fold(last())
+      if (kind === 'artist') {
+        const list = artistList().filter((a) => !q || fold(a.name).includes(q)).sort((a, b) => fold(a.name).startsWith(q) === fold(b.name).startsWith(q) ? 0 : fold(a.name).startsWith(q) ? -1 : 1).slice(0, 60)
+          .map((a) => ({ value: a.name, html: `<span class="im rd">${artistImg(a)}</span><span><b>${esc(a.name)}</b><small>${a.tracks.length ? plural(a.tracks.length, 'song') : 'No songs yet'}${a.saved ? '' : ' · from tags'}</small></span>` }))
+        const p = last()
+        if (p && !artistList().some((a) => akey(a.name) === akey(p))) list.push({ create: p, html: `<span class="im plus">${icon('plus')}</span><span><b>New artist “${esc(p)}”</b><small>Saved to your artists</small></span>` })
+        return list
+      }
+      const form = input.form || root
+      const who = (form.querySelector('[name=albumArtist]')?.value || form.querySelector('[name=artist],[name=upArtist]')?.value || '').split(/,\s*/)[0].trim()
+      const mine = who ? albumList().filter((a) => splitArtists(a.artist).some((n) => akey(n) === akey(who))) : albumList()
+      const list = mine.filter((a) => !q || fold(a.title).includes(q)).slice(0, 60)
+        .map((a) => ({ value: a.title, html: `<span class="im">${coverImg(a.tracks[0].id)}</span><span><b>${esc(a.title)}</b><small>${albumKind(a)} · ${esc(a.artist)}${a.year ? ' · ' + a.year : ''}</small></span>` }))
+      const p = last()
+      if (p && !mine.some((a) => akey(a.title) === akey(p))) list.push({ value: p, html: `<span class="im plus">${icon('plus')}</span><span><b>New album “${esc(p)}”</b><small>Made when you save${who ? ' · by ' + esc(who) : ''}</small></span>` })
+      if (!list.length) return [{ none: true, html: `<span><small>${who ? `No albums by ${esc(who)} yet: type a name for a new one` : 'Type an album name'}</small></span>` }]
+      return list
+    }
+    const place = () => {
+      const r = input.getBoundingClientRect(), below = innerHeight - r.bottom
+      box.style.left = r.left + 'px'; box.style.width = r.width + 'px'
+      if (below < 240 && r.top > below) { box.style.top = ''; box.style.bottom = (innerHeight - r.top + 4) + 'px'; box.style.maxHeight = Math.min(300, r.top - 12) + 'px' }
+      else { box.style.bottom = ''; box.style.top = (r.bottom + 4) + 'px'; box.style.maxHeight = Math.min(300, below - 12) + 'px' }
+    }
+    const show = (all) => {
+      items = options(all); act = -1
+      box.innerHTML = items.map((it, i) => `<div class="opt${it.none ? ' none' : ''}" data-i="${i}">${it.html}</div>`).join('')
+      box.hidden = !items.length; place()
+    }
+    const hide = () => { box.hidden = true; act = -1 }
+    const mark = () => box.querySelectorAll('.opt').forEach((o, i) => { o.classList.toggle('on', i === act); if (i === act) o.scrollIntoView({ block: 'nearest' }) })
+    const pick = async (it) => {
+      if (!it || it.none) return
+      let value = it.value
+      if (it.create) { try { value = (await saveArtist(it.create)).name; toast(`Saved artist ${value}: add a photo and an about text on their page`) } catch (e) { return toast(e.message) } }
+      if (kind === 'artist') { const parts = input.value.split(/,\s*/); parts[parts.length - 1] = value; input.value = parts.join(', ') } else input.value = value
+      hide(); input.dispatchEvent(new Event('change', { bubbles: true })); input.focus()
+    }
+    input.addEventListener('mousedown', () => { if (box.hidden) setTimeout(() => show(true)) })
+    input.addEventListener('input', () => show(false))
+    input.addEventListener('blur', () => setTimeout(hide, 120))
+    input.addEventListener('keydown', (e) => {
+      if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+        e.preventDefault()
+        if (box.hidden) return show(true)
+        act = (act + (e.key === 'ArrowDown' ? 1 : -1) + items.length) % items.length; mark()
+      } else if (e.key === 'Enter' && !box.hidden && act >= 0) { e.preventDefault(); pick(items[act]) }
+      else if (e.key === 'Escape' && !box.hidden) { e.preventDefault(); e.stopPropagation(); hide() }
+    })
+    caret.onmousedown = (e) => e.preventDefault()
+    caret.onclick = () => { if (box.hidden) { input.focus(); show(true) } else hide() }
+    box.onmousedown = (e) => e.preventDefault()
+    box.onclick = (e) => { const o = e.target.closest('.opt'); if (o) pick(items[+o.dataset.i]) }
+  })
+}
 
 // sends edits; songs that moved get new ids, so queues and the open page follow them
 async function saveEdits(edits) {
@@ -518,18 +609,18 @@ function editSongs(list) {
   const keep = one ? '' : 'Keep as is'
   const body = one ? `<div class="fields">
       ${field('title', 'Title', one.title, { wide: true })}
-      ${field('artist', 'Artist', one.artist, { list: 'dlArtists', ph: 'Imagine Dragons' })}
-      ${field('albumArtist', 'Album artist', one.albumArtist, { list: 'dlArtists', ph: 'Same as artist' })}
-      ${field('album', 'Album', one.album, { list: 'dlAlbums', wide: true, ph: 'Night Visions' })}
+      ${field('artist', 'Artist', one.artist, { combo: 'artist', ph: 'Choose or type an artist' })}
+      ${field('albumArtist', 'Album artist', one.albumArtist, { combo: 'artist', ph: 'Same as artist' })}
+      ${field('album', 'Album', one.album, { combo: 'album', wide: true, ph: 'Night Visions' })}
       ${field('no', 'Track number', one.no || '', { type: 'number' })}
       ${field('disc', 'Disc', one.disc || '', { type: 'number' })}
       ${field('year', 'Year', one.year || '', { type: 'number' })}
       ${field('genre', 'Genre', one.genre)}</div>${datalists(artistOf(one))}
       <p class="dnote">Saved into the file's tags. The file moves to <code>Artist/Album/</code> on the server, so a new album name moves the song to that album (an existing one with that name and artist, or a new one).</p>`
     : `<div class="fields">
-      ${field('artist', 'Artist', same('artist'), { list: 'dlArtists', ph: keep })}
-      ${field('albumArtist', 'Album artist', same('albumArtist'), { list: 'dlArtists', ph: keep })}
-      ${field('album', 'Album', same('album'), { list: 'dlAlbums', wide: true, ph: keep })}
+      ${field('artist', 'Artist', same('artist'), { combo: 'artist', ph: keep })}
+      ${field('albumArtist', 'Album artist', same('albumArtist'), { combo: 'artist', ph: keep })}
+      ${field('album', 'Album', same('album'), { combo: 'album', wide: true, ph: keep })}
       ${field('year', 'Year', same('year') || '', { type: 'number', ph: keep })}
       ${field('genre', 'Genre', same('genre'), { ph: keep })}</div>${datalists()}
       <label class="check"><input type="checkbox" name="renumber"> Number the tracks 1, 2, 3… in the order selected</label>
@@ -557,7 +648,12 @@ function editSongs(list) {
     sel.clear()
     followMoved(moved)
   })
-  if (one) $('#f_artist').addEventListener('change', () => { $('#dlAlbums').outerHTML = datalists($('#f_artist').value).split('</datalist>')[1] + '</datalist>' })
+  // the album artist follows the artist when it was the same
+  if (one) {
+    const ar = $('#f_artist'), aa = $('#f_albumArtist')
+    let prev = ar.value
+    ar.addEventListener('change', () => { if (aa.value && akey(aa.value) === akey(prev)) aa.value = splitArtists(ar.value)[0] || ar.value; prev = ar.value })
+  }
 }
 
 // after an edit the album page's id may be gone: open where the songs went
@@ -572,7 +668,7 @@ function followMoved(moved) {
 function editAlbum(a) {
   dialog('Edit album', `<div class="fields">
       ${field('title', 'Album name', a.title, { wide: true })}
-      ${field('artist', 'Album artist', a.artist, { list: 'dlArtists' })}
+      ${field('artist', 'Album artist', a.artist, { combo: 'artist' })}
       ${field('year', 'Year', a.year || '', { type: 'number' })}</div>${datalists()}
       <label class="check"><input type="checkbox" name="songArtist" checked> Songs by “${esc(a.artist)}” get the new artist too</label>
       <p class="dnote">Applies to all ${plural(a.tracks.length, 'song')}. Giving it the name and artist of another album merges the two.</p>
@@ -597,26 +693,43 @@ function editAlbum(a) {
 }
 
 function editArtist(ar) {
-  dialog('Rename artist', `<div class="fields">${field('name', 'Name', ar.name, { wide: true, list: 'dlArtists' })}</div>${datalists()}
-    <p class="dnote">Renames them on all ${plural(ar.tracks.length, 'song')} (artist and album artist tags). Use the name of another artist to merge the two, e.g. to fix “imagine dragons” or “Imagine Dragons ft. X”.</p>
+  dialog('Edit artist', `<div class="fields">${field('name', 'Name', ar.name, { wide: true })}
+    <div class="w">${field('bio', 'About', ar.bio || '', { type: 'textarea', ph: `Who ${ar.name} are, where they're from, members…` })}</div></div>
+    <p class="dnote">${ar.tracks.length ? `A new name is written into all ${plural(ar.tracks.length, 'song')} (artist and album artist tags). The name of another artist merges the two, e.g. to fix “imagine dragons”.` : 'No songs yet: upload some, or choose this artist when you edit a song.'}</p>
     <p style="margin:14px 0 0"><button type="button" class="btn" id="dPic">${icon('upload')}Choose artist photo</button></p>`, async (f) => {
-    const name = f.elements.name.value.trim()
+    const name = f.elements.name.value.trim(), bio = f.elements.bio.value
     if (!name) throw new Error('The artist needs a name')
-    if (name === ar.name) return
+    await post('artists', { old: ar.name, name, bio })
     const swap = (s) => splitArtists(s).length > 1
       ? String(s).split(new RegExp(`(?<![\\p{L}\\p{N}])${ar.name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![\\p{L}\\p{N}])`, 'giu')).join(name)
       : akey(s) === ar.key ? name : s
-    const edits = ar.tracks.map((t) => {
+    const edits = name === ar.name ? [] : ar.tracks.map((t) => {
       const e = { id: t.id }
       const na = swap(t.artist), nb = t.albumArtist ? swap(t.albumArtist) : ''
       if (na !== t.artist) e.artist = na
       if (nb !== (t.albumArtist || '')) e.albumArtist = nb
       return e
     }).filter((e) => Object.keys(e).length > 1)
-    await saveEdits(edits)
+    if (edits.length) await saveEdits(edits); else { await loadLibrary(); toast('Saved') }
     go(artistHref(name))
   })
   $('#dPic').onclick = () => pickPicture((file) => setArtistPicture(ar, file))
+}
+
+// a new artist, before any of their songs: name, about, photo
+function newArtist(name = '') {
+  let photo = null
+  dialog('New artist', `<div class="fields">${field('name', 'Name', name, { wide: true, ph: 'Imagine Dragons' })}
+    <div class="w">${field('bio', 'About', '', { type: 'textarea', ph: 'Optional' })}</div></div>
+    <p style="margin:14px 0 0"><button type="button" class="btn" id="dPic">${icon('upload')}Choose photo</button> <span class="dim" id="dPicName">Optional: else their Spotify photo is used</span></p>`, async (f) => {
+    const n = f.elements.name.value.trim()
+    if (!n) throw new Error('The artist needs a name')
+    if (artistList().some((a) => akey(a.name) === akey(n)) && !confirm(`${n} is already in your artists. Update them?`)) return false
+    const ar = await saveArtist(n, f.elements.bio.value)
+    if (photo) await api(`artist/image?name=${encodeURIComponent(ar.name)}`, { method: 'POST', body: photo }).catch((e) => toast(e.message))
+    coverV++; await loadLibrary(); go(artistHref(ar.name)); toast(`Saved ${ar.name}`)
+  }, { saveLabel: 'Create' })
+  $('#dPic').onclick = () => pickPicture((file) => { photo = file; $('#dPicName').textContent = file.name })
 }
 
 function pickPicture(cb) {
@@ -650,7 +763,7 @@ function viewUpload(v) {
       <input type="file" id="files" multiple hidden accept=".flac,.m4a,.alac,.wav,.aif,.aiff,.ape,.wv,.tta,.dsf,.dff,.mp3,.ogg,.opus,.aac,.mp4,.m4v,.mov,.mkv,.webm,.zip">
     </div>
     <div class="fileas"><h3>File under</h3><p>Optional. Leave empty to use each file's own tags. Set an artist to put everything you upload under them (e.g. <b>Imagine Dragons</b>), and an album to put it in one (e.g. <b>Night Visions</b>).</p>
-      <div class="fields">${field('upArtist', 'Artist', pre.artist, { list: 'dlArtists', ph: 'From the tags' })}${field('upAlbum', 'Album', pre.album, { list: 'dlAlbums', ph: 'From the tags (else “Singles”)' })}${field('upYear', 'Year', '', { type: 'number', ph: 'From the tags' })}</div>${datalists(pre.artist)}</div>
+      <div class="fields">${field('upArtist', 'Artist', pre.artist, { combo: 'artist', ph: 'From the tags' })}${field('upAlbum', 'Album', pre.album, { combo: 'album', ph: 'From the tags (else “Singles”)' })}${field('upYear', 'Year', '', { type: 'number', ph: 'From the tags' })}</div>${datalists(pre.artist)}</div>
     <div class="ups" id="ups"></div>
     <p class="note">Files are sorted into <code>Artist/Album/</code> on the server. A picture inside an album .zip (cover.jpg, folder.jpg…) becomes its cover; otherwise the picture inside the files is used. You can fix names, move songs between albums and set covers later from any album or artist page.<br>
     Files copied straight into the music folder on the server show up after a <button class="linkbtn" id="rescan">rescan</button>.</p>
@@ -668,7 +781,7 @@ function viewUpload(v) {
   drop.ondragover = (e) => { e.preventDefault(); drop.classList.add('over') }
   drop.ondragleave = () => drop.classList.remove('over')
   drop.ondrop = (e) => { e.preventDefault(); drop.classList.remove('over'); enqueueUploads([...e.dataTransfer.files]) }
-  $('#f_upArtist').addEventListener('change', () => { $('#dlAlbums').outerHTML = datalists($('#f_upArtist').value).split('</datalist>')[1] + '</datalist>' })
+  wireCombos(v)
   $('#rescan').onclick = async () => {
     toast('Scanning…')
     try { const r = await post('rescan'); await loadLibrary(); renderSide(); toast(`${r.total} songs (${r.added} new, ${r.removed} gone)`) } catch (e) { toast(e.message) }
@@ -957,7 +1070,7 @@ function renderNp(t) {
     <div class="npcover">${lib ? coverImg(t.id) : ph()}</div>
     <div class="npt">${lib ? `<a href="${albumHref(t.albumId)}">${esc(t.title)}</a>` : esc(t.title)}</div>
     <div class="npa">${lib ? artistLinks(t.artist) : esc(t.artist)}</div>
-    ${ar ? `<div class="npcard"><div class="npart" id="npArt"><span>About the artist</span></div><div class="cb" style="padding-top:12px"><div style="font-weight:700;font-size:16px"><a href="${artistHref(ar.name)}">${esc(ar.name)}</a></div><div class="dim">${plural(ar.tracks.length, 'song')} · ${plural(ar.albums.length, 'release')} in your library</div></div></div>` : ''}
+    ${ar ? `<div class="npcard"><div class="npart" id="npArt"><span>About the artist</span></div><div class="cb" style="padding-top:12px"><div style="font-weight:700;font-size:16px"><a href="${artistHref(ar.name)}">${esc(ar.name)}</a></div><div class="dim">${plural(ar.tracks.length, 'song')} · ${plural(ar.albums.length, 'release')} in your library</div>${ar.bio ? `<p class="npbio">${esc(ar.bio)}</p>` : ''}</div></div>` : ''}
     <div class="npcard"><div class="cardh">Credits${lib ? `<a href="#" id="npEdit">Edit</a>` : ''}</div><div class="cb">
       ${t.album ? `<div class="cred"><span>Album</span><span>${esc(t.album)}${t.year ? ' (' + t.year + ')' : ''}</span></div>` : ''}
       ${t.albumArtist && t.albumArtist !== t.artist ? `<div class="cred"><span>Album artist</span><span>${esc(t.albumArtist)}</span></div>` : ''}

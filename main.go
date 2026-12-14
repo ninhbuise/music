@@ -45,6 +45,7 @@ type App struct {
 	key      []byte
 	web      fs.FS
 	access   *Access
+	artists  *Artists
 
 	editMu sync.Mutex
 	failMu sync.Mutex
@@ -75,6 +76,7 @@ func main() {
 	app.lib = lib
 	app.spk = NewSpeaker(lib, device, data)
 	app.up = NewUploads(lib)
+	app.artists = NewArtists(data)
 	app.tor = NewTorrents(app.up, env("QBIT_URL", "http://127.0.0.1:8081"), env("MUSIC_TORRENT_DIR", "/mnt/data/Downloads/music"), data)
 	app.key = sessionKey(data)
 	if dev := os.Getenv("MUSIC_WEB"); dev != "" {
@@ -215,6 +217,7 @@ func (a *App) routes() http.Handler {
 		}
 		writeJSON(w, map[string]bool{"ok": true})
 	})
+	a.artistRoutes(priv)
 	priv("GET "+Base+"/api/artist/image", a.ArtistImage)
 	priv("POST "+Base+"/api/artist/image", func(w http.ResponseWriter, r *http.Request) {
 		if err := a.SetArtistImage(w, r); err != nil {
