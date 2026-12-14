@@ -1,0 +1,41 @@
+#!/bin/bash
+# Keep Spotify (Soloist) and the music service's speaker from playing over each other:
+#  - Spotify starts playing  -> pause the music speaker   (Soloist event stream)
+#  - music speaker starts    -> pause Spotify              (polls the music API every second)
+# Run by spotify-pauses-music.service; exits when either side goes away so systemd restarts it.
+set -u
+TOKEN=$(grep '^MUSIC_TOKEN=' "$HOME/apps/dapan/.env" | cut -d= -f2-)
+API=http://127.0.0.1:8310/music/api/speaker
+SOLOIST="$HOME/.local/soloist/soloist"
+music_state() { curl -sf -m 3 -H "Authorization: Bearer $TOKEN" "$API" | grep -o '"state":"[a-z]*"' | head -1 | cut -d'"' -f4; }
+
+spotify_to_music() {
+  "$SOLOIST" ctl trace | while IFS= read -r line; do
+    case "$line" in
+      *'"type":"playback_changed","status":"playing"'*)
+        if [ "$(music_state)" = playing ]; then
+          curl -sf -m 3 -o /dev/null -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+            -d '{"action":"pause"}' "$API" && echo "Spotify started: paused the music speaker"
+        fi ;;
+    esac
+  done
+}
+
+music_to_spotify() {
+  prev=$(music_state)
+  while sleep 1; do
+    cur=$(music_state)
+    if [ "$cur" = playing ] && [ "$prev" != playing ]; then
+      if "$SOLOIST" ctl now 2>/dev/null | grep -q '^ *playing'; then
+        "$SOLOIST" ctl pause >/dev/null && echo "Music speaker started: paused Spotify"
+      fi
+    fi
+    prev=$cur
+  done
+}
+
+spotify_to_music & a=$!
+music_to_spotify & b=$!
+wait -n
+kill $a $b 2>/dev/null
+exit 1

@@ -1,0 +1,13 @@
+[Unit]
+Description=Spotify Connect speaker "Stanmore" (Spotify Soloist via PipeWire -> 3.5mm jack)
+After=pipewire.service pipewire-pulse.service wireplumber.service network-online.target
+Wants=pipewire.service pipewire-pulse.service wireplumber.service
+
+[Service]
+EnvironmentFile=%h/.config/soloist.env
+ExecStart=/bin/sh -c 'exec %h/.local/soloist/soloist --device-name "Marshall Stanmore IV" --api-key "$SOLOIST_API_KEY" --initial-volume 70 --ws 127.0.0.1:0'
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=default.target

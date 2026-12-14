@@ -50,3 +50,18 @@ journalctl --user -u music -f
 - The speaker also plays songs that aren't files: `POST /api/speaker` with `streams: [{id, title, artist, album, duration, source, art}]`, where `source` is what yt-dlp fetches (a URL or `ytsearch1:…`). yt-dlp's output is piped into ffmpeg, because YouTube refuses direct fetches from ffmpeg.
 - `GET /api/find?q=` returns library matches plus Spotify's (`SPOTIFY_CLIENT_ID/_SECRET`, from here or home-lofi's .env). home-lofi's Speaker tab uses it.
 - Torrents (`torrent.go`): `GET/POST /api/torrents`, `POST /api/torrents/remove`. They're added to the local qBittorrent (`QBIT_URL`, default :8081, localhost auth bypass) under category `music` in `MUSIC_TORRENT_DIR` (default /mnt/data/Downloads/music). When one completes, the torrent is removed (files kept), its audio is filed like uploads, and the rest is deleted. The results are kept in data/torrents.json.
+
+## Spotify Connect ("Marshall Stanmore IV")
+
+The server is also a Spotify Connect speaker, through [Spotify Soloist](https://developer.spotify.com/documentation/soloist), Spotify's official headless client. librespot doesn't work: Spotify refuses its audio keys for newer accounts (`error audio key 0 1`). The files are in `spotify-connect/`:
+
+- `soloist.service`: runs `~/.local/soloist/soloist` as "Marshall Stanmore IV", with the API key in `~/.config/soloist.env` (`SOLOIST_API_KEY=…`, mode 600, never committed) and local control on `127.0.0.1` (`soloist ctl now|play|pause|trace`).
+- `spotify-pauses-music` + its service: Spotify starting pauses the speaker here, and the speaker starting pauses Spotify, so they never play over each other.
+
+Soloist needs PipeWire (`pipewire pipewire-pulse wireplumber pipewire-alsa`). `pipewire-alsa` routes aplay's `default` through it too, so both share the jack. Its discovery port is random, so ufw allows TCP from the LAN (192.168.1.0/24). Soloist builds expire 90 days after they're built (exit code 10). To update, download a fresh one:
+
+```
+cd ~/.local/soloist && curl -fL https://soloist-builds.spotifycdn.com/soloist_release_x86_64.tar.gz | tar -xz soloist && systemctl --user restart soloist
+```
+
+To install: `cp spotify-connect/*.service ~/.config/systemd/user/ && install -m 755 spotify-connect/spotify-pauses-music ~/.local/bin/ && systemctl --user daemon-reload && systemctl --user enable --now soloist spotify-pauses-music`.

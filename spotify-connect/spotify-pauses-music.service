@@ -1,0 +1,13 @@
+[Unit]
+Description=Spotify (Soloist) and the music speaker pause each other
+After=soloist.service music.service
+BindsTo=soloist.service
+
+[Service]
+ExecStart=%h/.local/bin/spotify-pauses-music
+KillMode=control-group
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=soloist.service
