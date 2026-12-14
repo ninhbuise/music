@@ -265,10 +265,9 @@ func (a *App) routes() http.Handler {
 
 	static := http.StripPrefix(Base+"/", http.FileServerFS(a.web))
 	m.HandleFunc("GET "+Base+"/", func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == Base+"/" {
-			w.Header().Set("Cache-Control", "no-cache")
-		}
-		w.Header().Set("Content-Security-Policy", "default-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; style-src 'self' 'unsafe-inline'")
+		// no-cache on every page file, not only the page: otherwise Cloudflare keeps an old style.css/app.js for hours
+		w.Header().Set("Cache-Control", "no-cache")
+		w.Header().Set("Content-Security-Policy", "default-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com")
 		static.ServeHTTP(w, r)
 	})
 	// home-lofi (Next.js) drops the trailing slash, so the page lives at /music itself (its links are absolute)
