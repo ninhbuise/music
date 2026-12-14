@@ -46,6 +46,7 @@ type App struct {
 	web      fs.FS
 	access   *Access
 
+	editMu sync.Mutex
 	failMu sync.Mutex
 	fails  map[string][]time.Time
 }
@@ -177,8 +178,50 @@ func (a *App) routes() http.Handler {
 			http.NotFound(w, r)
 			return
 		}
-		w.Header().Set("Cache-Control", "private, max-age=86400")
+		w.Header().Set("Cache-Control", "private, no-cache") // a cover set from the page shows at once
 		http.ServeFile(w, r, p)
+	})
+	// editing: song tags (written into the files), album covers, artist pictures: edit.go
+	priv("POST "+Base+"/api/edit", func(w http.ResponseWriter, r *http.Request) {
+		var edits []Edit
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4<<20)).Decode(&edits); err != nil || len(edits) == 0 {
+			http.Error(w, "bad request", 400)
+			return
+		}
+		a.editMu.Lock()
+		defer a.editMu.Unlock()
+		res := map[string]any{}
+		moved := map[string]string{}
+		var errs []string
+		for _, e := range edits {
+			t, err := a.Apply(e)
+			if err != nil {
+				name := e.ID
+				if o := a.lib.Get(e.ID); o != nil {
+					name = o.Title
+				}
+				errs = append(errs, name+": "+err.Error())
+				continue
+			}
+			moved[e.ID] = t.ID
+		}
+		res["moved"], res["errors"] = moved, errs
+		writeJSON(w, res)
+	})
+	priv("POST "+Base+"/api/album/{id}/cover", func(w http.ResponseWriter, r *http.Request) {
+		if err := a.SetAlbumCover(w, r); err != nil {
+			http.Error(w, err.Error(), 400)
+			return
+		}
+		writeJSON(w, map[string]bool{"ok": true})
+	})
+	priv("GET "+Base+"/api/artist/image", a.ArtistImage)
+	priv("POST "+Base+"/api/artist/image", func(w http.ResponseWriter, r *http.Request) {
+		if err := a.SetArtistImage(w, r); err != nil {
+			http.Error(w, err.Error(), 400)
+			return
+		}
+		writeJSON(w, map[string]bool{"ok": true})
 	})
 	priv("POST "+Base+"/api/upload", func(w http.ResponseWriter, r *http.Request) {
 		r.Body = http.MaxBytesReader(w, r.Body, 64<<20)

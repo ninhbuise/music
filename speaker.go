@@ -600,3 +600,15 @@ func (s *Speaker) Close() {
 	s.persist()
 	s.mu.Unlock()
 }
+
+// Rename follows a song whose file moved (an edit from the page): its new id takes the old one's place.
+func (s *Speaker) Rename(old, id string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := range s.queue {
+		if s.queue[i] == old {
+			s.queue[i] = id
+		}
+	}
+	s.persist()
+}

@@ -316,7 +316,7 @@ func (t *Torrents) importOne(hash string, q qbTorrent) {
 		if !audioExt[ext] {
 			return nil
 		}
-		tr, err := t.up.file(p, d.Name()) // moves it (same drive) to Artist/Album/
+		tr, err := t.up.file(p, d.Name(), nil) // moves it (same drive) to Artist/Album/
 		if err != nil {
 			res.Skip = append(res.Skip, err.Error())
 			return nil

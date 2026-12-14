@@ -297,8 +297,14 @@ func (l *Library) Remove(id string) error {
 	l.mu.Lock()
 	delete(l.tracks, id)
 	l.mu.Unlock()
-	// tidy empty album / artist folders
-	for d := filepath.Dir(abs); d != l.root && strings.HasPrefix(d, l.root); d = filepath.Dir(d) {
+	l.tidy(filepath.Dir(abs))
+	l.save()
+	return nil
+}
+
+// tidy removes album / artist folders left with no audio and no subfolders (a cover picture alone goes too).
+func (l *Library) tidy(dir string) {
+	for d := dir; d != l.root && strings.HasPrefix(d, l.root); d = filepath.Dir(d) {
 		ents, _ := os.ReadDir(d)
 		onlyArt := true
 		for _, e := range ents {
@@ -317,8 +323,13 @@ func (l *Library) Remove(id string) error {
 			break
 		}
 	}
-	l.save()
-	return nil
+}
+
+// drop forgets a track whose file has already been moved or replaced.
+func (l *Library) drop(id string) {
+	l.mu.Lock()
+	delete(l.tracks, id)
+	l.mu.Unlock()
 }
 
 type probeOut struct {

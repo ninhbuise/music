@@ -32,7 +32,10 @@ other sites can't send commands.
 
 `GET api/library`, `GET api/search?q=`, `GET api/albums?q=`, `GET api/album/{id}`, `GET api/track/{id}`,
 `GET api/stream/{id}[?flac=1&t=sec]`, `GET api/cover/{id}`, `POST api/upload?id=&name=&offset=&total=` (chunks),
-`POST api/rescan`, `DELETE api/track/{id}`, `GET api/speaker`,
+`POST api/rescan`, `DELETE api/track/{id}`,
+`POST api/edit [{id, title?, artist?, albumArtist?, album?, year?, no?, disc?, genre?}]` (writes the tags into the files with ffmpeg, streams copied, and re-files them under Artist/Album/; returns `moved` old id → new id),
+`POST api/album/{id}/cover` (picture body → cover.jpg in the album's folders), `GET|POST api/artist/image?name=` (Spotify's picture, cached in data/artists, or one sent from the page),
+upload extras `&artist=&album=&year=` (file everything under that artist / album), `GET api/speaker`,
 `POST api/speaker {"action": play|add|next-up|play-album|add-album|pause|resume|toggle|stop|next|prev|seek|jump|remove|clear|volume|repeat|shuffle, ...}`.
 
 ## Run

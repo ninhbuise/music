@@ -65,8 +65,8 @@ func (u *Uploads) Chunk(r *http.Request) (*UploadResult, error) {
 		return nil, errors.New("bad upload request")
 	}
 	ext := strings.ToLower(filepath.Ext(name))
-	if !audioExt[ext] && ext != ".zip" && !imageExt[ext] {
-		return nil, fmt.Errorf("%s: not an audio file, picture or .zip", name)
+	if !audioExt[ext] && !videoExt[ext] && ext != ".zip" && !imageExt[ext] {
+		return nil, fmt.Errorf("%s: not an audio file, video, picture or .zip", name)
 	}
 	part := filepath.Join(u.dir, id)
 	u.mu.Lock()
@@ -95,12 +95,16 @@ func (u *Uploads) Chunk(r *http.Request) (*UploadResult, error) {
 	res := &UploadResult{Done: true, Got: have}
 	switch {
 	case ext == ".zip":
-		err = u.unzip(part, res)
+		err = u.unzip(part, res, uploadTags(q))
 	case imageExt[ext]:
 		err = errors.New("send the picture together with its album's songs, inside a .zip")
 	default:
 		var t *Track
-		t, err = u.file(part, name)
+		if videoExt[ext] {
+			t, err = u.video(part, name, uploadTags(q))
+		} else {
+			t, err = u.file(part, name, uploadTags(q))
+		}
 		if t != nil {
 			res.Tracks = append(res.Tracks, t)
 		}
@@ -108,8 +112,17 @@ func (u *Uploads) Chunk(r *http.Request) (*UploadResult, error) {
 	return res, err
 }
 
-// file probes an uploaded audio file and moves it to Artist/Album/NN Title.ext.
-func (u *Uploads) file(tmp, name string) (*Track, error) {
+// file probes an uploaded audio file and moves it to Artist/Album/NN Title.ext. Tags in set
+// (ffmpeg names: artist, album_artist, album, title, date, track, disc, genre) are written into it first.
+func (u *Uploads) file(tmp, name string, set map[string]string) (*Track, error) {
+	if len(set) > 0 {
+		out := filepath.Join(u.dir, "t"+randID()+strings.ToLower(filepath.Ext(name)))
+		if err := retag(tmp, out, set); err != nil {
+			return nil, fmt.Errorf("%s: %v", name, err)
+		}
+		os.Remove(tmp)
+		tmp = out
+	}
 	p, err := ffprobe(tmp)
 	if err != nil {
 		return nil, fmt.Errorf("%s: can't read it as audio", name)
@@ -170,7 +183,28 @@ func (u *Uploads) file(tmp, name string) (*Track, error) {
 	return t, err
 }
 
-func (u *Uploads) unzip(path string, res *UploadResult) error {
+// uploadTags: the Upload page can file songs under an artist / album of your choice, whatever their tags say.
+func uploadTags(q map[string][]string) map[string]string {
+	set := map[string]string{}
+	get := func(k string) string {
+		if v := q[k]; len(v) > 0 {
+			return strings.TrimSpace(v[0])
+		}
+		return ""
+	}
+	if a := get("artist"); a != "" {
+		set["artist"], set["album_artist"] = a, a
+	}
+	if a := get("album"); a != "" {
+		set["album"] = a
+	}
+	if y := get("year"); y != "" {
+		set["date"] = y
+	}
+	return set
+}
+
+func (u *Uploads) unzip(path string, res *UploadResult, set map[string]string) error {
 	zr, err := zip.OpenReader(path)
 	if err != nil {
 		return errors.New("can't open the .zip")
@@ -198,7 +232,7 @@ func (u *Uploads) unzip(path string, res *UploadResult) error {
 			}
 			continue
 		}
-		if !audioExt[ext] {
+		if !audioExt[ext] && !videoExt[ext] {
 			continue
 		}
 		tmp, err := u.extract(f)
@@ -206,7 +240,12 @@ func (u *Uploads) unzip(path string, res *UploadResult) error {
 			res.Skip = append(res.Skip, filepath.Base(f.Name)+": "+err.Error())
 			continue
 		}
-		t, err := u.file(tmp, filepath.Base(f.Name))
+		var t *Track
+		if videoExt[ext] {
+			t, err = u.video(tmp, filepath.Base(f.Name), set)
+		} else {
+			t, err = u.file(tmp, filepath.Base(f.Name), set)
+		}
 		if err != nil {
 			os.Remove(tmp)
 			res.Skip = append(res.Skip, err.Error())

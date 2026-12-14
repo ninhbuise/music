@@ -1,23 +1,27 @@
 'use strict'
-// Music: library + two players. "Speaker" = the server's queue, played on its 3.5 mm jack (the Stanmore);
-// "This device" = an <audio> element here (on a phone: Bluetooth to the Stanmore).
-
-// 812 KB, 9.4 MB, 1.21 GB
-const bytes = (b) => b >= 1e9 ? `${(b / 1e9).toFixed(2)} GB` : b >= 1e6 ? `${(b / 1e6).toFixed(1)} MB` : `${Math.max(1, Math.round(b / 1e3))} KB`
-const TOR_STATE = { downloading: 'Downloading', forcedDL: 'Downloading', metaDL: 'Getting info', stalledDL: 'Waiting for peers', queuedDL: 'Queued', pausedDL: 'Paused', stoppedDL: 'Paused', checkingDL: 'Checking', checkingResumeData: 'Checking', allocating: 'Allocating', moving: 'Moving', error: 'Error', missingFiles: 'Files missing' }
+// Music: a Spotify-style page for the home server's library. Two players: "Speaker" = the server's queue on
+// its 3.5 mm jack (the Stanmore); "This device" = an <audio> element here (on a phone: Bluetooth to it).
+// Songs, albums and artists can be edited here: the server writes the tags into the files and files them
+// again under Artist/Album/ (edit.go).
 
 const API = '/music/api/'
 const $ = (s, el = document) => el.querySelector(s)
+const $$ = (s, el = document) => [...el.querySelectorAll(s)]
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]))
 const fmt = (s) => { s = Math.max(0, Math.floor(s || 0)); return s >= 3600 ? `${Math.floor(s / 3600)}:${String(Math.floor(s / 60) % 60).padStart(2, '0')}:${String(s % 60).padStart(2, '0')}` : `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}` }
+const long = (s) => { s = Math.round(s || 0); const h = Math.floor(s / 3600), m = Math.floor(s / 60) % 60; return h ? `${h} hr ${m} min` : `${m} min ${s % 60} sec` }
 const fold = (s) => String(s || '').toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '').replace(/đ/g, 'd')
+const bytes = (b) => b >= 1e9 ? `${(b / 1e9).toFixed(2)} GB` : b >= 1e6 ? `${(b / 1e6).toFixed(1)} MB` : `${Math.max(1, Math.round(b / 1e3))} KB`
+const icon = (n) => `<svg><use href="#i-${n}"/></svg>`
+const plural = (n, w) => `${n} ${w}${n === 1 ? '' : 's'}`
+const TOR_STATE = { downloading: 'Downloading', forcedDL: 'Downloading', metaDL: 'Getting info', stalledDL: 'Waiting for peers', queuedDL: 'Queued', pausedDL: 'Paused', stoppedDL: 'Paused', checkingDL: 'Checking', checkingResumeData: 'Checking', allocating: 'Allocating', moving: 'Moving', error: 'Error', missingFiles: 'Files missing' }
 
-let tracks = [], byId = {}, albums = [], scanning = false
+let tracks = [], byId = {}, albums = new Map(), artists = new Map(), scanning = false
 let out = localStorage.getItem('out') || 'speaker'
 let spk = null, spkAt = 0
 const dev = { queue: [], index: 0, repeat: 'off', shuffle: false, off: 0, transcoded: false }
 const audio = $('#audio')
-let dragging = false
+let dragging = false, coverV = 0
 
 async function api(path, opts = {}) {
   const r = await fetch(API + path, { ...opts, headers: { 'X-Music': '1', ...(opts.body && typeof opts.body === 'string' ? { 'Content-Type': 'application/json' } : {}), ...(opts.headers || {}) } })
@@ -33,12 +37,12 @@ const post = (path, body) => api(path, { method: 'POST', body: JSON.stringify(bo
 
 function toast(msg) {
   const t = $('#toast'); t.textContent = msg; t.classList.add('show')
-  clearTimeout(toast.h); toast.h = setTimeout(() => t.classList.remove('show'), 2600)
+  clearTimeout(toast.h); toast.h = setTimeout(() => t.classList.remove('show'), 2800)
 }
 
 // ---------- sign in ----------
 let me = {}
-function showLogin() { $('#lofiIn').hidden = !me.access; $('#pwBox').hidden = me.password === false; $('#login').hidden = false; $('#app').hidden = true; $('#bar').hidden = true; if (!$('#pwBox').hidden) $('#pw').focus() }
+function showLogin() { $('#lofiIn').hidden = !me.access; $('#pwBox').hidden = me.password === false; $('#login').hidden = false; $('#app').hidden = true; $('#bar').hidden = true; $('#tabs').hidden = true; if (!$('#pwBox').hidden) $('#pw').focus() }
 $('#loginForm').onsubmit = async (e) => {
   e.preventDefault(); $('#loginErr').textContent = ''
   const r = await fetch(API + 'login', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Music': '1' }, body: JSON.stringify({ password: $('#pw').value }) })
@@ -46,161 +50,628 @@ $('#loginForm').onsubmit = async (e) => {
   $('#pw').value = ''; start()
 }
 
-// ---------- library ----------
+// ---------- library: albums and artists ----------
+// "Imagine Dragons, Kendrick Lamar" / "A feat. B" / "A; B": a song shows under each of its artists
+const splitArtists = (s) => String(s || '').split(/\s*(?:;|, |\s+feat\.?\s+|\s+ft\.?\s+|\s+featuring\s+)\s*/i).map((x) => x.trim()).filter(Boolean)
+const artistOf = (t) => t.albumArtist || t.artist || 'Unknown artist'
+const akey = (name) => fold(name).trim()
+
 async function loadLibrary() {
   const r = await api('library')
   tracks = r.tracks; scanning = r.scanning
   byId = Object.fromEntries(tracks.map((t) => [t.id, t]))
-  const m = new Map()
-  for (const t of tracks) {
-    let a = m.get(t.albumId)
-    if (!a) m.set(t.albumId, a = { id: t.albumId, title: t.album, artist: t.albumArtist || t.artist, year: t.year, tracks: [], added: 0 })
-    a.tracks.push(t); a.added = Math.max(a.added, t.added)
+  albums = new Map(); artists = new Map()
+  const artist = (name) => {
+    const k = akey(name)
+    let a = artists.get(k)
+    if (!a) artists.set(k, a = { key: k, name, tracks: [], albums: [], appears: [], added: 0, duration: 0 })
+    return a
   }
-  albums = [...m.values()]
+  for (const t of tracks) {
+    let a = albums.get(t.albumId)
+    if (!a) albums.set(t.albumId, a = { id: t.albumId, title: t.album, artist: artistOf(t), year: t.year, tracks: [], added: 0, duration: 0, size: 0 })
+    a.tracks.push(t); a.added = Math.max(a.added, t.added); a.duration += t.duration; a.size += t.size
+    if (!a.year && t.year) a.year = t.year
+    const names = new Set([...splitArtists(t.artist), ...splitArtists(t.albumArtist)].map((n) => n))
+    const seen = new Set()
+    for (const n of names) {
+      const ar = artist(n)
+      if (seen.has(ar.key)) continue
+      seen.add(ar.key)
+      ar.tracks.push(t); ar.added = Math.max(ar.added, t.added); ar.duration += t.duration
+    }
+  }
+  for (const a of albums.values()) {
+    const own = new Set(splitArtists(a.artist).map(akey))
+    for (const k of own) artist(splitArtists(a.artist).find((n) => akey(n) === k)).albums.push(a)
+    // albums of other artists that this one sings on
+    for (const t of a.tracks) for (const n of splitArtists(t.artist)) {
+      const ar = artists.get(akey(n))
+      if (ar && !own.has(ar.key) && !ar.appears.includes(a)) ar.appears.push(a)
+    }
+  }
+  for (const ar of artists.values()) ar.albums.sort((x, y) => (y.year || 0) - (x.year || 0) || y.added - x.added)
 }
+
+const albumList = () => [...albums.values()].sort((a, b) => b.added - a.added)
+const artistList = () => [...artists.values()].filter((a) => a.tracks.length).sort((a, b) => a.name.localeCompare(b.name))
+const findArtist = (name) => artists.get(akey(name))
+const albumKind = (a) => a.tracks.length <= 3 ? 'Single' : a.tracks.length <= 6 ? 'EP' : 'Album'
 
 function badge(t) {
   if (!t) return ''
-  const codec = { flac: 'FLAC', alac: 'ALAC', wavpack: 'WV', ape: 'APE', tta: 'TTA' }[t.codec] || (t.codec.startsWith('pcm_') ? 'PCM' : t.codec.startsWith('dsd') ? 'DSD' : t.codec.toUpperCase())
-  if (!t.lossless) return `<span class="badge lossy">${esc(codec)}${t.bitrate ? ' ' + t.bitrate : ''}</span>`
+  const codec = { flac: 'FLAC', alac: 'ALAC', wavpack: 'WV', ape: 'APE', tta: 'TTA', vorbis: 'OGG' }[t.codec] || (t.codec?.startsWith('pcm_') ? 'PCM' : t.codec?.startsWith('dsd') ? 'DSD' : String(t.codec || '').toUpperCase())
+  if (!t.lossless) return `<span class="badge">${esc(codec)}${t.bitrate ? ' ' + t.bitrate : ''}</span>`
   const khz = (t.rate / 1000).toFixed(t.rate % 1000 ? 1 : 0)
   const hi = (t.bits || 16) > 16 || t.rate > 48000
-  return `<span class="badge${hi ? ' hi' : ''}">${esc(codec)} ${t.bits ? t.bits + '/' : ''}${khz}</span>`
+  return `<span class="badge ${hi ? 'hi' : 'll'}">${esc(codec)} ${t.bits ? t.bits + '/' : ''}${khz}</span>`
 }
-const cover = (id) => id ? `${API}cover/${id}` : ''
-const coverImg = (id) => `<img class="cvimg" src="${cover(id)}" alt="" loading="lazy">`
-// an album without a picture gets a ♪ placeholder (no inline handlers: the page's CSP forbids them)
+
+// ---------- pictures ----------
+const cover = (id) => id ? `${API}cover/${id}${coverV ? '?v=' + coverV : ''}` : ''
+const ph = () => `<div class="ph">${icon('note')}</div>`
+const coverImg = (id) => id && byId[id] ? `<img class="cvimg" src="${cover(id)}" alt="" loading="lazy">` : ph()
+const artistSrc = (name) => `${API}artist/image?name=${encodeURIComponent(name)}${coverV ? '&v=' + coverV : ''}`
+const artistImg = (ar) => `<img class="cvimg" src="${artistSrc(ar.name)}" data-fb="${esc(ar.albums[0]?.tracks[0]?.id || ar.tracks[0]?.id || '')}" alt="" loading="lazy">`
+// a missing picture: an artist falls back to one of their covers, then a ♪ (no inline handlers: the CSP forbids them)
 document.addEventListener('error', (e) => {
-  if (e.target.classList?.contains('cvimg')) e.target.replaceWith(Object.assign(document.createElement('div'), { className: 'ph', textContent: '♪' }))
+  const el = e.target
+  if (!el.classList?.contains('cvimg')) return
+  if (el.dataset.fb) { const fb = el.dataset.fb; delete el.dataset.fb; el.src = cover(fb); return }
+  el.replaceWith(Object.assign(document.createElement('div'), { className: 'ph', innerHTML: icon('note') }))
 }, true)
 
-// ---------- views ----------
+// the average colour of a picture, darkened a little: the page header's gradient
+const colors = new Map()
+function tint(src) {
+  if (!src) return Promise.resolve('#535353')
+  if (colors.has(src)) return colors.get(src)
+  const p = new Promise((res) => {
+    const im = new Image()
+    im.onload = () => {
+      try {
+        const c = document.createElement('canvas'); c.width = c.height = 12
+        const x = c.getContext('2d', { willReadFrequently: true }); x.drawImage(im, 0, 0, 12, 12)
+        const d = x.getImageData(0, 0, 12, 12).data
+        let r = 0, g = 0, b = 0, n = 0
+        for (let i = 0; i < d.length; i += 4) {
+          const mx = Math.max(d[i], d[i + 1], d[i + 2]), mn = Math.min(d[i], d[i + 1], d[i + 2])
+          const w = 1 + (mx - mn) / 32 // colourful pixels count more
+          r += d[i] * w; g += d[i + 1] * w; b += d[i + 2] * w; n += w
+        }
+        r /= n; g /= n; b /= n
+        const l = (0.3 * r + 0.59 * g + 0.11 * b) / 255, k = l > 0.45 ? 0.45 / l : 1
+        res(`rgb(${Math.round(r * k)},${Math.round(g * k)},${Math.round(b * k)})`)
+      } catch { res('#535353') }
+    }
+    im.onerror = () => res('#535353')
+    im.src = src
+  })
+  colors.set(src, p)
+  return p
+}
+function paint(el, src) { tint(src).then((c) => el.style.setProperty('--c', c)) }
+
+// ---------- routing ----------
+let view = { tab: 'home' }
 function route() {
   const h = location.hash.replace(/^#\/?/, '')
-  const [tab, arg] = h.split('/')
-  document.querySelectorAll('nav a').forEach((a) => a.classList.toggle('on', a.dataset.tab === (tab || 'albums') || (tab === 'album' && a.dataset.tab === 'albums')))
+  const i = h.indexOf('/')
+  const tab = (i < 0 ? h : h.slice(0, i)) || 'home', arg = i < 0 ? '' : decodeURIComponent(h.slice(i + 1))
+  const same = view.tab === tab && view.arg === arg
+  view = { tab, arg, more: same ? view.more : '' }
+  $('#menu').hidden = true
+  if (!same) { sel.clear(); $('#main').scrollTop = 0 }
+  $$('#tabs a').forEach((a) => a.classList.toggle('on', a.dataset.tab === tab))
+  $('#homeBtn').classList.toggle('on', tab === 'home')
   const v = $('#view')
-  if (tab === 'album') return viewAlbum(v, decodeURIComponent(arg || ''))
-  if (tab === 'songs') return viewSongs(v)
-  if (tab === 'queue') return viewQueue(v)
-  if (tab === 'upload') return viewUpload(v)
-  return viewAlbums(v)
+  if (tab === 'album') viewAlbum(v, arg)
+  else if (tab === 'artist') viewArtist(v, arg)
+  else if (tab === 'songs') viewSongs(v)
+  else if (tab === 'queue') viewQueue(v)
+  else if (tab === 'upload') viewUpload(v)
+  else if (tab === 'search') viewSearch(v)
+  else if (tab === 'library') viewLibrary(v)
+  else viewHome(v)
+  renderSide()
 }
 window.addEventListener('hashchange', route)
-$('#q').addEventListener('input', () => { clearTimeout(route.h); route.h = setTimeout(route, 120) })
+const go = (h) => { if (location.hash === h) route(); else location.hash = h }
+const artistHref = (name) => `#/artist/${encodeURIComponent(name)}`
+const albumHref = (id) => `#/album/${encodeURIComponent(id)}`
+const artistLinks = (s) => splitArtists(s).map((n) => `<a href="${artistHref(n)}">${esc(n)}</a>`).join(', ') || 'Unknown artist'
 
-function matches(t, words) {
-  const hay = fold(`${t.title} ${t.artist} ${t.albumArtist} ${t.album}`)
-  return words.every((w) => hay.includes(w))
+$('#q').addEventListener('input', () => {
+  clearTimeout(route.h)
+  route.h = setTimeout(() => { if (view.tab !== 'search') location.hash = '#/search'; else route() }, 120)
+})
+$('#q').addEventListener('focus', () => { if (view.tab !== 'search' && $('#q').value) location.hash = '#/search' })
+
+// ---------- sidebar: Your Library ----------
+let libFilter = localStorage.getItem('libFilter') || ''
+function renderSide(box = $('#libList'), chips = $('#libChips')) {
+  chips.innerHTML = ['Artists', 'Albums'].map((c) => `<button class="chip${libFilter === c ? ' on' : ''}" data-c="${c}">${c}</button>`).join('')
+  chips.querySelectorAll('[data-c]').forEach((b) => b.onclick = () => { libFilter = libFilter === b.dataset.c ? '' : b.dataset.c; localStorage.setItem('libFilter', libFilter); renderSide(box, chips) })
+  const words = fold($('#libQ').value).split(/\s+/).filter(Boolean)
+  const ok = (s) => words.every((w) => fold(s).includes(w))
+  const cur = curTrack()
+  const curArtists = new Set(cur ? [...splitArtists(cur.artist), ...splitArtists(cur.albumArtist)].map(akey) : [])
+  let html = `<a class="li${view.tab === 'songs' ? ' on' : ''}" href="#/songs"><div class="im" style="background:linear-gradient(135deg,#450af5,#c4efd9);display:grid;place-items:center">${icon('note')}</div><div class="tx"><div class="t1">All songs</div><div class="t2">Playlist · ${plural(tracks.length, 'song')}</div></div></a>`
+  if (libFilter !== 'Albums') html += artistList().filter((a) => ok(a.name)).map((a) => `<a class="li${view.tab === 'artist' && akey(view.arg) === a.key ? ' on' : ''}${curArtists.has(a.key) ? ' playing' : ''}" href="${artistHref(a.name)}"><div class="im rd">${artistImg(a)}</div><div class="tx"><div class="t1">${esc(a.name)}</div><div class="t2">Artist · ${plural(a.tracks.length, 'song')}</div></div></a>`).join('')
+  if (libFilter !== 'Artists') html += albumList().filter((a) => ok(a.title + ' ' + a.artist)).map((a) => `<a class="li${view.tab === 'album' && view.arg === a.id ? ' on' : ''}${cur?.albumId === a.id ? ' playing' : ''}" href="${albumHref(a.id)}"><div class="im">${coverImg(a.tracks[0].id)}</div><div class="tx"><div class="t1">${esc(a.title)}</div><div class="t2">${albumKind(a)} · ${esc(a.artist)}</div></div></a>`).join('')
+  box.innerHTML = html
+}
+$('#libQ').addEventListener('input', () => renderSide())
+
+function viewLibrary(v) { // phones: the sidebar as a page
+  v.innerHTML = `<div class="pad"><h1 class="greet">Your Library</h1><div class="chips" id="mChips" style="padding:0 0 10px"></div><div class="liblist" id="mList" style="padding:0;overflow:visible"></div></div>`
+  renderSide($('#mList'), $('#mChips'))
 }
 
-function viewAlbums(v) {
-  const words = fold($('#q').value).split(/\s+/).filter(Boolean)
-  if (!tracks.length) {
-    v.innerHTML = `<h2>Your library is empty</h2><p class="dim">${scanning ? 'Scanning the music folder…' : 'Upload some FLAC files or album .zip files to get started.'}</p><p><a href="#/upload"><button class="primary">Upload music</button></a></p>`
-    return
-  }
-  let list = [...albums].sort((a, b) => b.added - a.added)
-  let songs = []
-  if (words.length) {
-    list = list.filter((a) => words.every((w) => fold(`${a.title} ${a.artist}`).includes(w)))
-    songs = tracks.filter((t) => matches(t, words)).slice(0, 50)
-  }
-  v.innerHTML = `<h2>${words.length ? 'Albums' : 'Recently added'}</h2>
-    <div class="grid">${list.map((a) => `<a class="album" href="#/album/${encodeURIComponent(a.id)}"><div class="cv">${coverImg(a.tracks[0].id)}</div><div class="ttl">${esc(a.title)}</div><div class="art">${esc(a.artist)}${a.year ? ' · ' + a.year : ''}</div></a>`).join('') || '<p class="dim">No albums match.</p>'}</div>
-    ${words.length ? `<h2 style="margin-top:28px">Songs</h2>${trackTable(songs, { album: true })}` : ''}`
-  bindTable(v, songs)
+// ---------- cards ----------
+const albumCard = (a, sub) => `<div class="card" data-href="${albumHref(a.id)}"><div class="cv">${coverImg(a.tracks[0].id)}<button class="hplay${playingIn(a.tracks) ? ' on' : ''}" data-play-album="${esc(a.id)}" aria-label="Play">${icon(playingIn(a.tracks) && player().playing() ? 'pause' : 'play')}</button></div><div class="t1">${esc(a.title)}</div><div class="t2">${sub ?? `${a.year ? a.year + ' • ' : ''}${esc(a.artist)}`}</div></div>`
+const artistCard = (a) => `<div class="card" data-href="${artistHref(a.name)}"><div class="cv rd">${artistImg(a)}<button class="hplay${playingIn(a.tracks) ? ' on' : ''}" data-play-artist="${esc(a.name)}" aria-label="Play">${icon(playingIn(a.tracks) && player().playing() ? 'pause' : 'play')}</button></div><div class="t1">${esc(a.name)}</div><div class="t2">Artist</div></div>`
+function bindCards(v) {
+  v.querySelectorAll('[data-href]').forEach((c) => c.onclick = (e) => { if (!e.target.closest('button,a')) location.hash = c.dataset.href })
+  v.querySelectorAll('[data-play-album]').forEach((b) => b.onclick = (e) => { e.stopPropagation(); const a = albums.get(b.dataset.playAlbum); if (a) playOrToggle(a.tracks) })
+  v.querySelectorAll('[data-play-artist]').forEach((b) => b.onclick = (e) => { e.stopPropagation(); const a = findArtist(b.dataset.playArtist); if (a) playOrToggle(a.tracks) })
+}
+const playingIn = (list) => { const c = curTrack(); return !!c && list.some((t) => t.id === c.id) }
+function playOrToggle(list, shuffle) {
+  if (playingIn(list) && !shuffle) return player().toggle()
+  let ids = list.map((t) => t.id)
+  if (shuffle) ids = ids.sort(() => Math.random() - 0.5)
+  playList(ids, 0)
 }
 
+function emptyLibrary(v) {
+  v.innerHTML = `<div class="empty"><h2>Your library is empty</h2><p>${scanning ? 'Scanning the music folder…' : 'Upload songs or whole album .zip files to get started.'}</p><a class="btn white" href="#/upload">Upload music</a></div>`
+}
+
+// ---------- home ----------
+function viewHome(v) {
+  if (!tracks.length) return emptyLibrary(v)
+  const h = new Date().getHours()
+  const recent = albumList()
+  const short = [{ songs: true }, ...recent.slice(0, 7)]
+  v.innerHTML = `<div class="grad" id="hg"></div><div class="pad" style="position:relative">
+    <h1 class="greet">${h < 5 ? 'Good night' : h < 12 ? 'Good morning' : h < 18 ? 'Good afternoon' : 'Good evening'}</h1>
+    <div class="shortcuts">${short.map((a) => a.songs
+      ? `<div class="sc" data-href="#/songs"><div class="im" style="background:linear-gradient(135deg,#450af5,#c4efd9);display:grid;place-items:center">${icon('note')}</div><div class="t1">All songs</div><button class="hplay bigplay" data-play-all aria-label="Play">${icon('play')}</button></div>`
+      : `<div class="sc" data-href="${albumHref(a.id)}" data-tint="${esc(a.tracks[0].id)}"><div class="im">${coverImg(a.tracks[0].id)}</div><div class="t1">${esc(a.title)}</div><button class="hplay bigplay" data-play-album="${esc(a.id)}" aria-label="Play">${icon(playingIn(a.tracks) && player().playing() ? 'pause' : 'play')}</button></div>`).join('')}</div>
+    <div class="sec"><div class="sech"><h2>Your artists</h2><a href="#/search">Show all</a></div><div class="row">${artistList().sort((a, b) => b.tracks.length - a.tracks.length).slice(0, 12).map(artistCard).join('')}</div></div>
+    <div class="sec"><div class="sech"><h2>Recently added</h2></div><div class="row">${recent.slice(0, 18).map((a) => albumCard(a)).join('')}</div></div>
+  </div>`
+  bindCards(v)
+  $('[data-play-all]', v).onclick = (e) => { e.stopPropagation(); playOrToggle(tracks) }
+  paint($('#hg'), cover(recent[0]?.tracks[0].id))
+  v.querySelectorAll('.sc[data-tint]').forEach((s) => s.onmouseenter = () => paint($('#hg'), cover(s.dataset.tint)))
+}
+
+// ---------- search ----------
+function viewSearch(v) {
+  const q = $('#q').value.trim()
+  const words = fold(q).split(/\s+/).filter(Boolean)
+  if (!tracks.length) return emptyLibrary(v)
+  if (!words.length) {
+    v.innerHTML = `<div class="pad"><div class="sec" style="margin-top:8px"><div class="sech"><h2>Artists</h2></div><div class="row">${artistList().map(artistCard).join('')}</div></div>
+      <div class="sec"><div class="sech"><h2>Albums</h2></div><div class="row">${[...albums.values()].sort((a, b) => a.artist.localeCompare(b.artist) || (a.year || 0) - (b.year || 0)).map((a) => albumCard(a)).join('')}</div></div></div>`
+    bindCards(v); return
+  }
+  const has = (s) => words.every((w) => fold(s).includes(w))
+  const ars = artistList().filter((a) => has(a.name))
+  const als = albumList().filter((a) => has(a.title + ' ' + a.artist))
+  const songs = tracks.filter((t) => has(`${t.title} ${t.artist} ${t.albumArtist} ${t.album}`))
+  const starts = (s) => fold(s).startsWith(fold(q))
+  const top = ars.find((a) => starts(a.name)) ? { ar: ars.find((a) => starts(a.name)) } : als.find((a) => starts(a.title)) ? { al: als.find((a) => starts(a.title)) } : songs[0] ? { t: songs[0] } : ars[0] ? { ar: ars[0] } : als[0] ? { al: als[0] } : null
+  if (!top) { v.innerHTML = `<div class="empty"><h2>No results found for “${esc(q)}”</h2><p>Check the spelling, or try other words.</p></div>`; return }
+  const topHtml = top.ar ? `<div class="topcard" data-href="${artistHref(top.ar.name)}"><div class="cv rd">${artistImg(top.ar)}</div><div class="t1">${esc(top.ar.name)}</div><div class="t2"><b>Artist</b></div><button class="hplay" data-play-artist="${esc(top.ar.name)}">${icon('play')}</button></div>`
+    : top.al ? `<div class="topcard" data-href="${albumHref(top.al.id)}"><div class="cv">${coverImg(top.al.tracks[0].id)}</div><div class="t1">${esc(top.al.title)}</div><div class="t2">${esc(top.al.artist)} <b>${albumKind(top.al)}</b></div><button class="hplay" data-play-album="${esc(top.al.id)}">${icon('play')}</button></div>`
+    : `<div class="topcard" data-song="${esc(top.t.id)}"><div class="cv">${coverImg(top.t.id)}</div><div class="t1">${esc(top.t.title)}</div><div class="t2">${esc(top.t.artist)} <b>Song</b></div><button class="hplay" data-play-song>${icon('play')}</button></div>`
+  v.innerHTML = `<div class="pad">
+    <div class="top-res"><div><div class="sech"><h2>Top result</h2></div>${topHtml}</div>
+      <div><div class="sech"><h2>Songs</h2></div><div id="s4"></div></div></div>
+    ${ars.length ? `<div class="sec"><div class="sech"><h2>Artists</h2></div><div class="row">${ars.slice(0, 12).map(artistCard).join('')}</div></div>` : ''}
+    ${als.length ? `<div class="sec"><div class="sech"><h2>Albums</h2></div><div class="row">${als.slice(0, 18).map((a) => albumCard(a)).join('')}</div></div>` : ''}
+    ${songs.length > 4 ? `<div class="sec"><div class="sech"><h2>All matching songs</h2></div><div id="sAll"></div></div>` : ''}
+  </div>`
+  bindCards(v)
+  const ts = $('[data-song]', v)
+  if (ts) ts.onclick = () => playList(songs.map((t) => t.id), 0)
+  trackList($('#s4'), songs.slice(0, 4), { cover: true, head: false, noalb: true })
+  if (songs.length > 4) trackList($('#sAll'), songs.slice(0, 500), { cover: true })
+}
+
+// ---------- album ----------
 function viewAlbum(v, id) {
-  const a = albums.find((x) => x.id === id)
-  if (!a) { v.innerHTML = '<p class="dim">Album not found.</p>'; return }
-  const total = a.tracks.reduce((s, t) => s + t.duration, 0)
-  const size = a.tracks.reduce((s, t) => s + t.size, 0)
-  v.innerHTML = `<div class="ahead"><div class="cover">${coverImg(a.tracks[0].id)}</div><div>
-      <h1>${esc(a.title)}</h1><div>${esc(a.artist)}${a.year ? ' · ' + a.year : ''}</div>
-      <div class="dim" style="margin-top:4px">${a.tracks.length} songs · ${fmt(total)} · ${bytes(size)} · ${badge(a.tracks[0])}</div>
-      <div class="btns"><button class="primary" id="aPlay">▶ Play</button><button id="aShuf">⤮ Shuffle</button><button id="aAdd">+ Queue</button></div>
-    </div></div>${trackTable(a.tracks, { del: true })}`
-  $('#aPlay').onclick = () => playList(a.tracks.map((t) => t.id), 0)
-  $('#aShuf').onclick = () => { const ids = a.tracks.map((t) => t.id).sort(() => Math.random() - 0.5); playList(ids, 0) }
+  const a = albums.get(id)
+  if (!a) { v.innerHTML = '<div class="empty"><h2>Album not found</h2><p>It may have been edited or deleted.</p><a class="btn white" href="#/">Home</a></div>'; return }
+  const ar = findArtist(splitArtists(a.artist)[0] || a.artist)
+  const discs = new Set(a.tracks.map((t) => t.disc || 1)).size > 1
+  v.innerHTML = `<div class="grad" id="ag" style="height:520px"></div>
+    <div class="head"><div class="art">${coverImg(a.tracks[0].id)}<div class="edit" id="aCover">${icon('edit')}Choose photo</div></div>
+      <div class="info"><div class="kind">${albumKind(a)}</div><h1 class="${a.title.length > 28 ? 'long' : ''}">${esc(a.title)}</h1>
+        <div class="meta">${ar ? `<span class="av">${artistImg(ar)}</span>` : ''}<b>${artistLinks(a.artist)}</b>${a.year ? `<span class="dot">${a.year}</span>` : ''}<span class="dot">${plural(a.tracks.length, 'song')}, ${long(a.duration)}</span><span class="dot">${bytes(a.size)}</span><span class="dot">${badge(a.tracks[0])}</span></div></div></div>
+    <div class="acts"><button class="bigplay" id="aPlay" aria-label="Play">${icon(playingIn(a.tracks) && player().playing() ? 'pause' : 'play')}</button>
+      <button class="ic sm" id="aShuf" title="Shuffle play">${icon('shuffle')}</button>
+      <button class="ic sm" id="aAdd" title="Add to queue">${icon('plus')}</button>
+      <button class="ic sm" id="aEdit" title="Edit album">${icon('edit')}</button>
+      <button class="ic" id="aMore" title="More options">${icon('more')}</button></div>
+    <div class="body"><div id="aList"></div>
+      <p class="hint">${a.tracks[0].path ? esc(a.tracks[0].path.split('/').slice(0, -1).join('/')) : ''} · Ctrl / Shift + click (or ⋯ › Select songs) to pick several songs, then edit or move them together.</p>
+      ${ar && ar.albums.length > 1 ? `<div class="sec"><div class="sech"><h2>More by ${esc(ar.name)}</h2><a href="${artistHref(ar.name)}">Show discography</a></div><div class="row">${ar.albums.filter((x) => x !== a).slice(0, 12).map((x) => albumCard(x, `${x.year || ''}${x.year ? ' • ' : ''}${albumKind(x)}`)).join('')}</div></div>` : ''}
+    </div>`
+  paint($('#ag'), cover(a.tracks[0].id))
+  bindCards(v)
+  trackList($('#aList'), a.tracks, { noalb: true, numbers: 'no', discs })
+  $('#aPlay').onclick = () => playOrToggle(a.tracks)
+  $('#aShuf').onclick = () => playOrToggle(a.tracks, true)
   $('#aAdd').onclick = () => addList(a.tracks.map((t) => t.id))
-  bindTable(v, a.tracks)
+  $('#aEdit').onclick = () => editAlbum(a)
+  $('#aCover').onclick = () => pickPicture((f) => setAlbumCover(a, f))
+  $('#aMore').onclick = (e) => showMenu(e, [
+    { label: 'Add to queue', icon: 'queue', fn: () => addList(a.tracks.map((t) => t.id)) },
+    { label: 'Edit album', icon: 'edit', fn: () => editAlbum(a) },
+    { label: 'Choose cover photo', icon: 'upload', fn: () => pickPicture((f) => setAlbumCover(a, f)) },
+    { label: 'Select songs', icon: 'edit', fn: () => { sel.mode = true; toast('Tap songs to select them') } },
+    { label: 'Upload songs to this album', icon: 'plus', fn: () => { upPreset = { artist: a.artist, album: a.title }; go('#/upload') } },
+    ar && { label: 'Go to artist', icon: 'lib', fn: () => go(artistHref(ar.name)) },
+    '-',
+    { label: 'Delete album', icon: 'x', danger: true, fn: () => deleteTracks(a.tracks, `the album “${a.title}” (${plural(a.tracks.length, 'song')})`) },
+  ])
 }
 
+// ---------- artist ----------
+function viewArtist(v, name) {
+  const ar = findArtist(name)
+  if (!ar || !ar.tracks.length) { v.innerHTML = '<div class="empty"><h2>Artist not found</h2><p>They may have been renamed.</p><a class="btn white" href="#/">Home</a></div>'; return }
+  const songs = [...ar.tracks].sort((a, b) => b.added - a.added)
+  const expanded = view.more === ar.key
+  v.innerHTML = `<div class="head artist" id="arHead" style="background-color:#333"><div class="info"><div class="kind">Artist</div><h1>${esc(ar.name)}</h1>
+      <div class="meta" style="color:#fff">${plural(ar.tracks.length, 'song')}<span class="dot">${plural(ar.albums.length, 'release')}</span><span class="dot">${long(ar.duration)}</span></div></div></div>
+    <div class="dark" id="arDark"><div class="acts"><button class="bigplay" id="arPlay" aria-label="Play">${icon(playingIn(ar.tracks) && player().playing() ? 'pause' : 'play')}</button>
+      <button class="ic sm" id="arShuf" title="Shuffle play">${icon('shuffle')}</button>
+      <button class="ic sm" id="arEdit" title="Rename / merge artist">${icon('edit')}</button>
+      <button class="ic" id="arMore" title="More options">${icon('more')}</button></div>
+    <div class="body"><div class="sech"><h2>Songs</h2></div><div id="arList"></div>
+      ${songs.length > 10 ? `<button class="btn" id="arMoreSongs" style="margin-top:10px">${expanded ? 'Show less' : `See all ${songs.length}`}</button>` : ''}
+      ${ar.albums.length ? `<div class="sec"><div class="sech"><h2>Discography</h2></div><div class="row">${ar.albums.map((x) => albumCard(x, `${x.year || 'Unknown year'} • ${albumKind(x)}`)).join('')}</div></div>` : ''}
+      ${ar.appears.length ? `<div class="sec"><div class="sech"><h2>Appears on</h2></div><div class="row">${ar.appears.map((x) => albumCard(x)).join('')}</div></div>` : ''}
+    </div></div>`
+  // the artist's picture (Spotify's, or one set here) as the banner; else their newest cover
+  const head = $('#arHead'), fb = cover(ar.albums[0]?.tracks[0].id || ar.tracks[0].id)
+  const im = new Image()
+  im.onload = () => { head.style.backgroundImage = `url("${im.src}")`; tint(im.src).then((c) => { head.style.backgroundColor = c; $('#arDark').style.background = `linear-gradient(${c.replace('rgb', 'rgba').replace(')', ',.35)')}, var(--panel) 260px)` }) }
+  im.onerror = () => { if (im.src !== new URL(fb, location.href).href) im.src = fb }
+  im.src = artistSrc(ar.name)
+  bindCards(v)
+  trackList($('#arList'), expanded ? songs : songs.slice(0, 10), { cover: true, numbers: 'index' })
+  if ($('#arMoreSongs')) $('#arMoreSongs').onclick = () => { view.more = expanded ? '' : ar.key; viewArtist(v, name) }
+  $('#arPlay').onclick = () => playOrToggle(songs)
+  $('#arShuf').onclick = () => playOrToggle(songs, true)
+  $('#arEdit').onclick = () => editArtist(ar)
+  $('#arMore').onclick = (e) => showMenu(e, [
+    { label: 'Add all to queue', icon: 'queue', fn: () => addList(songs.map((t) => t.id)) },
+    { label: 'Rename / merge artist', icon: 'edit', fn: () => editArtist(ar) },
+    { label: 'Select songs', icon: 'edit', fn: () => { sel.mode = true; view.more = ar.key; viewArtist(v, name); toast('Tap songs to select them') } },
+    { label: 'Choose artist photo', icon: 'upload', fn: () => pickPicture((f) => setArtistPicture(ar, f)) },
+    { label: 'Upload songs for this artist', icon: 'plus', fn: () => { upPreset = { artist: ar.name }; go('#/upload') } },
+  ])
+}
+
+// ---------- all songs ----------
 function viewSongs(v) {
-  const words = fold($('#q').value).split(/\s+/).filter(Boolean)
-  const list = words.length ? tracks.filter((t) => matches(t, words)) : tracks
-  v.innerHTML = `<h2>Songs <span class="dim" style="font-size:14px;font-weight:400">${list.length}</span></h2>${trackTable(list.slice(0, 1500), { album: true, del: true })}`
-  bindTable(v, list.slice(0, 1500))
+  if (!tracks.length) return emptyLibrary(v)
+  const list = [...tracks].sort((a, b) => b.added - a.added)
+  const dur = list.reduce((s, t) => s + t.duration, 0)
+  v.innerHTML = `<div class="grad" style="--c:#5038a0;height:520px"></div>
+    <div class="head liked"><div class="art">${icon('note')}</div><div class="info"><div class="kind">Playlist</div><h1>All songs</h1>
+      <div class="meta"><b>Your library</b><span class="dot">${plural(list.length, 'song')}, ${long(dur)}</span></div></div></div>
+    <div class="acts"><button class="bigplay" id="sPlay" aria-label="Play">${icon(playingIn(list) && player().playing() ? 'pause' : 'play')}</button>
+      <button class="ic sm" id="sShuf" title="Shuffle play">${icon('shuffle')}</button>
+      <button class="btn" id="sSel">Select songs</button></div>
+    <div class="body"><div id="sList"></div><p class="hint">Ctrl / Shift + click (or “Select songs”) to pick several, then edit their artist or album together.</p></div>`
+  trackList($('#sList'), list, { cover: true, numbers: 'index' })
+  $('#sPlay').onclick = () => playOrToggle(list)
+  $('#sShuf').onclick = () => playOrToggle(list, true)
+  $('#sSel').onclick = () => { sel.mode = !sel.mode; $('#sSel').textContent = sel.mode ? 'Done selecting' : 'Select songs'; if (!sel.mode) sel.clear() }
 }
 
+// ---------- queue ----------
 function viewQueue(v) {
   const q = out === 'speaker' ? (spk?.queue || []) : dev.queue
-  const idx = out === 'speaker' ? spk?.index : dev.index
-  const list = q.map((id) => byId[id] || spk?.ext?.[id]).filter(Boolean)
-  v.innerHTML = `<h2>Queue · ${out === 'speaker' ? '🔊 Speaker' : '📱 This device'}</h2>
-    ${list.length ? `<p><button id="qClear">Clear queue</button></p>` : '<p class="dim">The queue is empty. Pick an album or a song.</p>'}
-    <table class="tracks">${list.map((t, i) => `<tr data-i="${i}" class="${i === idx ? 'cur' : ''}"><td class="n">${i === idx ? '♪' : i + 1}</td><td class="t"><div>${esc(t.title)}</div><div class="sub">${esc(t.artist)} · ${esc(t.album)}</div></td><td class="f">${badge(t)}</td><td class="d">${fmt(t.duration)}</td><td class="a"><button data-rm="${i}" title="Remove">✕</button></td></tr>`).join('')}</table>`
-  if (list.length) $('#qClear').onclick = () => player().clear()
-  v.querySelectorAll('tr[data-i]').forEach((tr) => tr.onclick = (e) => {
-    const rm = e.target.closest('[data-rm]')
-    if (rm) player().remove(+rm.dataset.rm); else player().jump(+tr.dataset.i)
-  })
+  const idx = out === 'speaker' ? spk?.index ?? 0 : dev.index
+  const get = (id) => byId[id] || spk?.ext?.[id]
+  const cur = q[idx] && get(q[idx])
+  const next = q.slice(idx + 1).map((id, i) => ({ t: get(id), i: idx + 1 + i })).filter((x) => x.t)
+  v.innerHTML = `<div class="pad"><div class="sech" style="margin-top:8px"><h2 style="font-size:32px">Queue</h2>${q.length ? '<button class="btn" id="qClear">Clear queue</button>' : ''}</div>
+    <p class="dim" style="margin-top:-4px">Playing on ${out === 'speaker' ? 'the Speaker (Stanmore)' : 'this device'}</p>
+    ${cur ? `<h3 class="dim" style="margin:22px 0 8px">Now playing</h3><div id="qNow"></div>` : '<div class="empty"><h2>The queue is empty</h2><p>Pick an album or a song.</p></div>'}
+    ${next.length ? `<h3 class="dim" style="margin:26px 0 8px">Next up</h3><div id="qNext"></div>` : ''}</div>`
+  if (q.length) $('#qClear').onclick = () => player().clear()
+  if (cur) trackList($('#qNow'), [cur], { cover: true, head: false, queue: [idx] })
+  if (next.length) trackList($('#qNext'), next.map((x) => x.t), { cover: true, head: false, queue: next.map((x) => x.i) })
 }
 
-function trackTable(list, o = {}) {
-  const cur = curTrack()?.id
-  return `<table class="tracks">${list.map((t, i) => `<tr data-i="${i}" class="${t.id === cur ? 'cur' : ''}">
-    <td class="n">${t.id === cur ? '♪' : (o.album ? i + 1 : t.no || i + 1)}</td>
-    <td class="t"><div>${esc(t.title)}</div><div class="sub">${esc(t.artist)}${o.album ? ' · ' + esc(t.album) : ''}</div></td>
-    <td class="f">${badge(t)}</td><td class="d">${fmt(t.duration)}</td>
-    <td class="a"><button data-add title="Play next">⤵</button>${o.del ? '<button data-del title="Delete file">🗑</button>' : ''}</td></tr>`).join('')}</table>`
-}
+// ---------- track lists ----------
+// selection: Ctrl/Cmd click toggles, Shift click extends, then the blue bar edits / queues / deletes them together
+const sel = { ids: new Set(), last: -1, mode: false, clear() { this.ids.clear(); this.last = -1; this.mode = false; $$('.tr.sel').forEach((r) => r.classList.remove('sel')); $('#selbar')?.remove() } }
 
-function bindTable(v, list) {
-  v.querySelectorAll('table.tracks tr[data-i]').forEach((tr) => tr.onclick = async (e) => {
-    const t = list[+tr.dataset.i]
-    if (e.target.closest('[data-add]')) { player().nextUp([t.id]); toast(`Plays next: ${t.title}`); return }
-    if (e.target.closest('[data-del]')) {
-      if (!confirm(`Delete "${t.title}" from the server? The file is removed for good.`)) return
-      try { await api('track/' + t.id, { method: 'DELETE' }); await loadLibrary(); route(); toast('Deleted') } catch (err) { toast(err.message) }
-      return
+function trackList(box, list, o = {}) {
+  const cur = curTrack()?.id, playing = player().playing()
+  const head = o.head !== false
+  box.innerHTML = `<div class="tl${o.noalb ? ' noalb' : ''}">${head ? `<div class="tr th"><div class="n">#</div><div>Title</div>${o.noalb ? '' : '<div>Album</div>'}<div class="d">${icon('clock')}<span style="width:28px"></span></div></div>` : ''}
+    ${list.map((t, i) => {
+      const disc = o.discs && (i === 0 || (list[i - 1].disc || 1) !== (t.disc || 1)) ? `<div class="discno">${icon('note')} Disc ${t.disc || 1}</div>` : ''
+      const isCur = t.id === cur && (!o.queue || i === 0 && box.id === 'qNow')
+      const n = isCur && playing ? '<span class="eq"><i></i><i></i><i></i></span>' : (o.numbers === 'no' ? t.no || i + 1 : i + 1)
+      return `${disc}<div class="tr${isCur ? ' cur' : ''}${sel.ids.has(t.id) ? ' sel' : ''}" data-i="${i}">
+        <div class="n"><span class="no">${n}</span><span class="pl">${icon(isCur && playing ? 'pause' : 'play')}</span></div>
+        <div class="tc">${o.cover ? `<div class="im">${coverImg(t.id)}</div>` : ''}<div class="tx"><div class="t1">${esc(t.title)}</div><div class="t2">${byId[t.id] ? artistLinks(t.artist) : esc(t.artist)}</div></div></div>
+        ${o.noalb ? '' : `<div class="alb">${byId[t.id] ? `<a href="${albumHref(t.albumId)}">${esc(t.album)}</a>` : esc(t.album)}</div>`}
+        <div class="d">${badge(t)}<span class="dur">${fmt(t.duration)}</span><button class="ic" data-more aria-label="More options for ${esc(t.title)}">${icon('more')}</button></div></div>`
+    }).join('')}</div>`
+  box.querySelectorAll('.tr[data-i]').forEach((row) => row.onclick = (e) => {
+    const i = +row.dataset.i, t = list[i]
+    if (e.target.closest('a')) return
+    if (e.target.closest('[data-more]')) return trackMenu(e, t, list, o.queue?.[i])
+    if (e.ctrlKey || e.metaKey || e.shiftKey || sel.mode || (sel.ids.size && !e.target.closest('.n'))) {
+      if (e.shiftKey && sel.last >= 0) { const [a, b] = [Math.min(sel.last, i), Math.max(sel.last, i)]; for (let k = a; k <= b; k++) sel.ids.add(list[k].id) }
+      else if (sel.ids.has(t.id)) sel.ids.delete(t.id); else sel.ids.add(t.id)
+      sel.last = i
+      box.querySelectorAll('.tr[data-i]').forEach((r) => r.classList.toggle('sel', sel.ids.has(list[+r.dataset.i].id)))
+      return selBar(box, list)
     }
-    playList(list.map((x) => x.id), +tr.dataset.i)
+    if (o.queue) return player().jump(o.queue[i])
+    if (t.id === cur && e.target.closest('.n')) return player().toggle()
+    playList(list.map((x) => x.id), i)
   })
+  box.querySelectorAll('.tr[data-i]').forEach((row) => row.oncontextmenu = (e) => { e.preventDefault(); const i = +row.dataset.i; trackMenu(e, list[i], list, o.queue?.[i]) })
+  if (sel.ids.size) selBar(box, list)
+}
+
+function selBar(box, list) {
+  let bar = $('#selbar')
+  const chosen = () => tracks.filter((t) => sel.ids.has(t.id))
+  if (!sel.ids.size) { bar?.remove(); return }
+  if (!bar) { bar = document.createElement('div'); bar.id = 'selbar'; bar.className = 'selbar'; box.prepend(bar) }
+  bar.innerHTML = `<span class="grow">${plural(sel.ids.size, 'song')} selected</span><button class="btn" data-a="play">${icon('play')}Play</button><button class="btn" data-a="queue">${icon('queue')}Add to queue</button><button class="btn" data-a="edit">${icon('edit')}Edit / move</button><button class="btn" data-a="del">Delete</button><button class="ic" data-a="x" style="color:#fff" title="Clear selection">${icon('x')}</button>`
+  bar.querySelectorAll('[data-a]').forEach((b) => b.onclick = () => {
+    const c = chosen()
+    if (b.dataset.a === 'play') playList(c.map((t) => t.id), 0)
+    if (b.dataset.a === 'queue') addList(c.map((t) => t.id))
+    if (b.dataset.a === 'edit') editSongs(c)
+    if (b.dataset.a === 'del') deleteTracks(c, plural(c.length, 'song'))
+    if (b.dataset.a === 'x') sel.clear()
+  })
+}
+
+function trackMenu(e, t, list, qi) {
+  const lib = !!byId[t.id]
+  showMenu(e, [
+    { label: 'Play', icon: 'play', fn: () => qi != null ? player().jump(qi) : playList(list.map((x) => x.id), list.indexOf(t)) },
+    { label: 'Play next', icon: 'next', fn: () => { player().nextUp([t.id]); toast(`Plays next: ${t.title}`) } },
+    qi == null && { label: 'Add to queue', icon: 'queue', fn: () => addList([t.id]) },
+    qi != null && { label: 'Remove from queue', icon: 'x', fn: () => player().remove(qi) },
+    '-',
+    lib && { label: 'Edit song info', icon: 'edit', fn: () => editSongs([t]) },
+    lib && { label: 'Go to artist', icon: 'lib', fn: () => go(artistHref(splitArtists(t.artist)[0] || artistOf(t))) },
+    lib && { label: 'Go to album', icon: 'note', fn: () => go(albumHref(t.albumId)) },
+    lib && '-',
+    lib && { label: 'Delete file', icon: 'x', danger: true, fn: () => deleteTracks([t], `“${t.title}”`) },
+  ])
+}
+
+// ---------- menus & dialogs ----------
+function showMenu(e, items) {
+  e.stopPropagation()
+  const m = $('#menu')
+  items = items.filter(Boolean)
+  m.innerHTML = items.map((it, i) => it === '-' ? '<hr>' : `<button data-i="${i}" class="${it.danger ? 'danger' : ''}">${icon(it.icon || 'note')}${esc(it.label)}</button>`).join('')
+  m.querySelectorAll('[data-i]').forEach((b) => b.onclick = () => { closeMenu(); items[+b.dataset.i].fn() })
+  m.hidden = false
+  const r = m.getBoundingClientRect(), x = e.clientX ?? e.target.getBoundingClientRect().left, y = e.clientY ?? e.target.getBoundingClientRect().bottom
+  m.style.left = Math.max(8, Math.min(x - (x > innerWidth / 2 ? r.width : 0), innerWidth - r.width - 8)) + 'px'
+  m.style.top = Math.max(8, Math.min(y, innerHeight - r.height - 8)) + 'px'
+}
+function closeMenu() { $('#menu').hidden = true; $('#devMenu').hidden = true }
+document.addEventListener('click', (e) => { if (!e.target.closest('.menu') && !e.target.closest('#bDev') && !e.target.closest('#connect')) closeMenu() })
+document.addEventListener('keydown', (e) => { if (e.key === 'Escape') { closeMenu(); sel.clear() } })
+$('#main').addEventListener('scroll', () => { $('#menu').hidden = true }, { passive: true })
+
+function dialog(title, body, onSave, { danger, saveLabel = 'Save' } = {}) {
+  const d = $('#dlg'), f = $('#dlgForm')
+  f.innerHTML = `<div class="dh"><h3>${esc(title)}</h3><button type="button" class="iconbtn" data-close aria-label="Close">${icon('x')}</button></div>${body}
+    <div class="dfoot"><span class="grow err" id="dErr"></span><button type="button" class="btn" data-close>Cancel</button><button type="submit" class="btn ${danger ? 'danger' : 'white'}" id="dSave">${esc(saveLabel)}</button></div>`
+  f.querySelectorAll('[data-close]').forEach((b) => b.onclick = () => d.close())
+  f.onsubmit = async (e) => {
+    e.preventDefault()
+    $('#dSave').disabled = true; $('#dSave').textContent = 'Saving…'
+    try { if (await onSave(f) !== false) d.close() } catch (err) { $('#dErr').textContent = err.message }
+    $('#dSave').disabled = false; $('#dSave').textContent = saveLabel
+  }
+  d.showModal()
+  f.querySelector('input')?.focus()
+}
+const field = (name, label, value, o = {}) => `<div class="field${o.wide ? ' w' : ''}"><label for="f_${name}">${esc(label)}</label><input id="f_${name}" name="${name}" type="${o.type || 'text'}" value="${esc(value ?? '')}" placeholder="${esc(o.ph || '')}" ${o.list ? `list="${o.list}"` : ''} autocomplete="off" ${o.type === 'number' ? 'min="0" max="9999"' : ''}></div>`
+const datalists = (artist) => `<datalist id="dlArtists">${artistList().map((a) => `<option value="${esc(a.name)}">`).join('')}</datalist>
+  <datalist id="dlAlbums">${[...new Set(albumList().filter((a) => !artist || akey(a.artist) === akey(artist)).map((a) => a.title))].map((t) => `<option value="${esc(t)}">`).join('')}</datalist>`
+
+// sends edits; songs that moved get new ids, so queues and the open page follow them
+async function saveEdits(edits) {
+  if (!edits.length) return {}
+  const r = await post('edit', edits)
+  const moved = r.moved || {}
+  dev.queue = dev.queue.map((id) => moved[id] || id)
+  localStorage.setItem('dev', JSON.stringify({ queue: dev.queue, index: dev.index, repeat: dev.repeat, shuffle: dev.shuffle }))
+  coverV++
+  await loadLibrary()
+  await pollSpeaker()
+  if (r.errors?.length) toast(r.errors.join(' · '))
+  else toast(edits.length === 1 ? 'Saved' : `Saved ${edits.length} songs`)
+  return moved
+}
+
+function editSongs(list) {
+  const one = list.length === 1 ? list[0] : null
+  const same = (k) => list.every((t) => (t[k] || '') === (list[0][k] || '')) ? list[0][k] || '' : ''
+  const keep = one ? '' : 'Keep as is'
+  const body = one ? `<div class="fields">
+      ${field('title', 'Title', one.title, { wide: true })}
+      ${field('artist', 'Artist', one.artist, { list: 'dlArtists', ph: 'Imagine Dragons' })}
+      ${field('albumArtist', 'Album artist', one.albumArtist, { list: 'dlArtists', ph: 'Same as artist' })}
+      ${field('album', 'Album', one.album, { list: 'dlAlbums', wide: true, ph: 'Night Visions' })}
+      ${field('no', 'Track number', one.no || '', { type: 'number' })}
+      ${field('disc', 'Disc', one.disc || '', { type: 'number' })}
+      ${field('year', 'Year', one.year || '', { type: 'number' })}
+      ${field('genre', 'Genre', one.genre)}</div>${datalists(artistOf(one))}
+      <p class="dnote">Saved into the file's tags. The file moves to <code>Artist/Album/</code> on the server, so a new album name moves the song to that album (an existing one with that name and artist, or a new one).</p>`
+    : `<div class="fields">
+      ${field('artist', 'Artist', same('artist'), { list: 'dlArtists', ph: keep })}
+      ${field('albumArtist', 'Album artist', same('albumArtist'), { list: 'dlArtists', ph: keep })}
+      ${field('album', 'Album', same('album'), { list: 'dlAlbums', wide: true, ph: keep })}
+      ${field('year', 'Year', same('year') || '', { type: 'number', ph: keep })}
+      ${field('genre', 'Genre', same('genre'), { ph: keep })}</div>${datalists()}
+      <label class="check"><input type="checkbox" name="renumber"> Number the tracks 1, 2, 3… in the order selected</label>
+      <p class="dnote">Fields left empty stay as they are on each song. Use this to put loose songs under one artist (e.g. “Imagine Dragons”) or into an album (e.g. “Night Visions”).</p>`
+  dialog(one ? 'Edit song info' : `Edit ${list.length} songs`, body, async (f) => {
+    const val = (n) => f.elements[n]?.value.trim()
+    const edits = list.map((t, i) => {
+      const e = { id: t.id }
+      for (const k of ['title', 'artist', 'albumArtist', 'album', 'genre']) {
+        const v = val(k)
+        if (v == null) continue
+        if (one ? v !== (t[k] || '') : v !== '' && v !== (t[k] || '')) e[k] = v
+      }
+      for (const k of ['no', 'disc', 'year']) {
+        const v = val(k)
+        if (v == null || (!one && v === '')) continue
+        const n = parseInt(v, 10) || 0
+        if (n !== (t[k] || 0)) e[k] = n
+      }
+      if (!one && f.elements.renumber?.checked && (t.no || 0) !== i + 1) e.no = i + 1
+      return e
+    }).filter((e) => Object.keys(e).length > 1)
+    if (!edits.length) return
+    const moved = await saveEdits(edits)
+    sel.clear()
+    followMoved(moved)
+  })
+  if (one) $('#f_artist').addEventListener('change', () => { $('#dlAlbums').outerHTML = datalists($('#f_artist').value).split('</datalist>')[1] + '</datalist>' })
+}
+
+// after an edit the album page's id may be gone: open where the songs went
+function followMoved(moved) {
+  if (view.tab === 'album' && !albums.get(view.arg)) {
+    const nid = Object.values(moved).map((id) => byId[id]).find(Boolean)
+    if (nid) return go(albumHref(nid.albumId))
+  }
+  route(); render(true)
+}
+
+function editAlbum(a) {
+  dialog('Edit album', `<div class="fields">
+      ${field('title', 'Album name', a.title, { wide: true })}
+      ${field('artist', 'Album artist', a.artist, { list: 'dlArtists' })}
+      ${field('year', 'Year', a.year || '', { type: 'number' })}</div>${datalists()}
+      <label class="check"><input type="checkbox" name="songArtist" checked> Songs by “${esc(a.artist)}” get the new artist too</label>
+      <p class="dnote">Applies to all ${plural(a.tracks.length, 'song')}. Giving it the name and artist of another album merges the two.</p>
+      <p style="margin:14px 0 0"><button type="button" class="btn" id="dCover">${icon('upload')}Choose cover photo</button></p>`, async (f) => {
+    const title = f.elements.title.value.trim(), artist = f.elements.artist.value.trim(), year = parseInt(f.elements.year.value, 10) || 0
+    if (!title) throw new Error('The album needs a name')
+    const edits = a.tracks.map((t) => {
+      const e = { id: t.id }
+      if (title !== t.album) e.album = title
+      if (artist !== a.artist) {
+        e.albumArtist = artist
+        if (f.elements.songArtist.checked && akey(t.artist) === akey(a.artist)) e.artist = artist
+      }
+      if (year !== (t.year || 0)) e.year = year
+      return e
+    }).filter((e) => Object.keys(e).length > 1)
+    const moved = await saveEdits(edits)
+    const nt = byId[moved[a.tracks[0].id] || a.tracks[0].id]
+    if (nt) go(albumHref(nt.albumId)); else route()
+  })
+  $('#dCover').onclick = () => pickPicture((file) => setAlbumCover(a, file))
+}
+
+function editArtist(ar) {
+  dialog('Rename artist', `<div class="fields">${field('name', 'Name', ar.name, { wide: true, list: 'dlArtists' })}</div>${datalists()}
+    <p class="dnote">Renames them on all ${plural(ar.tracks.length, 'song')} (artist and album artist tags). Use the name of another artist to merge the two, e.g. to fix “imagine dragons” or “Imagine Dragons ft. X”.</p>
+    <p style="margin:14px 0 0"><button type="button" class="btn" id="dPic">${icon('upload')}Choose artist photo</button></p>`, async (f) => {
+    const name = f.elements.name.value.trim()
+    if (!name) throw new Error('The artist needs a name')
+    if (name === ar.name) return
+    const swap = (s) => splitArtists(s).length > 1
+      ? String(s).split(new RegExp(`(?<![\\p{L}\\p{N}])${ar.name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![\\p{L}\\p{N}])`, 'giu')).join(name)
+      : akey(s) === ar.key ? name : s
+    const edits = ar.tracks.map((t) => {
+      const e = { id: t.id }
+      const na = swap(t.artist), nb = t.albumArtist ? swap(t.albumArtist) : ''
+      if (na !== t.artist) e.artist = na
+      if (nb !== (t.albumArtist || '')) e.albumArtist = nb
+      return e
+    }).filter((e) => Object.keys(e).length > 1)
+    await saveEdits(edits)
+    go(artistHref(name))
+  })
+  $('#dPic').onclick = () => pickPicture((file) => setArtistPicture(ar, file))
+}
+
+function pickPicture(cb) {
+  const i = Object.assign(document.createElement('input'), { type: 'file', accept: 'image/*' })
+  i.onchange = () => i.files[0] && cb(i.files[0])
+  i.click()
+}
+async function setAlbumCover(a, file) {
+  try { await api(`album/${a.id}/cover`, { method: 'POST', body: file }); coverV++; colors.clear(); toast('Cover changed'); route(); render(true) } catch (e) { toast(e.message) }
+}
+async function setArtistPicture(ar, file) {
+  try { await api(`artist/image?name=${encodeURIComponent(ar.name)}`, { method: 'POST', body: file }); coverV++; colors.clear(); toast('Photo changed'); route() } catch (e) { toast(e.message) }
+}
+
+function deleteTracks(list, what) {
+  dialog('Delete from the server?', `<p style="margin:0">This deletes ${esc(what)} from the music folder for good.</p>`, async () => {
+    let n = 0
+    for (const t of list) { try { await api('track/' + t.id, { method: 'DELETE' }); n++ } catch (e) { toast(e.message) } }
+    sel.clear(); await loadLibrary(); await pollSpeaker(); route(); toast(`Deleted ${plural(n, 'song')}`)
+  }, { danger: true, saveLabel: 'Delete' })
 }
 
 // ---------- upload ----------
 const CHUNK = 8 << 20
-let upQueue = [], uploading = false
+let upQueue = [], uploading = false, upPreset = null
 function viewUpload(v) {
-  v.innerHTML = `<h2>Upload</h2>
-    <div class="drop" id="drop">Drop FLAC / ALAC / WAV / AIFF / APE / WV / DSD files or whole album <b>.zip</b> files here
-      <div><button class="primary" id="pick">Choose files</button></div>
-      <input type="file" id="files" multiple hidden accept=".flac,.m4a,.alac,.wav,.aif,.aiff,.ape,.wv,.tta,.dsf,.dff,.mp3,.ogg,.opus,.aac,.zip">
+  const pre = upPreset || {}; upPreset = null
+  v.innerHTML = `<div class="pad"><h1 class="greet">Upload</h1>
+    <div class="drop" id="drop">${icon('upload').replace('<svg>', '<svg class="big">')}Drop songs (FLAC, ALAC, WAV, AIFF, APE, WV, DSD, MP3…), music videos (<b>.mp4</b>, MKV, WebM, MOV: the sound is kept) or whole album <b>.zip</b> files here
+      <div><button class="btn white" id="pick">Choose files</button></div>
+      <input type="file" id="files" multiple hidden accept=".flac,.m4a,.alac,.wav,.aif,.aiff,.ape,.wv,.tta,.dsf,.dff,.mp3,.ogg,.opus,.aac,.mp4,.m4v,.mov,.mkv,.webm,.zip">
     </div>
+    <div class="fileas"><h3>File under</h3><p>Optional. Leave empty to use each file's own tags. Set an artist to put everything you upload under them (e.g. <b>Imagine Dragons</b>), and an album to put it in one (e.g. <b>Night Visions</b>).</p>
+      <div class="fields">${field('upArtist', 'Artist', pre.artist, { list: 'dlArtists', ph: 'From the tags' })}${field('upAlbum', 'Album', pre.album, { list: 'dlAlbums', ph: 'From the tags (else “Singles”)' })}${field('upYear', 'Year', '', { type: 'number', ph: 'From the tags' })}</div>${datalists(pre.artist)}</div>
     <div class="ups" id="ups"></div>
-    <p class="note">Files are sorted into <code>Artist/Album/</code> by their tags. A picture inside an album .zip (cover.jpg, folder.jpg…) becomes the album cover; otherwise the picture embedded in the files is used.<br>
-    Files copied straight into the music folder on the server show up after <button id="rescan">Rescan folder</button></p>
-    <h2>From a torrent</h2>
+    <p class="note">Files are sorted into <code>Artist/Album/</code> on the server. A picture inside an album .zip (cover.jpg, folder.jpg…) becomes its cover; otherwise the picture inside the files is used. You can fix names, move songs between albums and set covers later from any album or artist page.<br>
+    Files copied straight into the music folder on the server show up after a <button class="linkbtn" id="rescan">rescan</button>.</p>
+    <div class="sec"><div class="sech"><h2>From a torrent</h2></div>
     <div class="tor-add">
       <textarea id="torLink" rows="2" placeholder="magnet:?xt=urn:btih:…  or a https://… link to a .torrent (one per line)"></textarea>
-      <div><button class="primary" id="torGo">Download</button> <button id="torPick">Choose .torrent file</button>
+      <div><button class="btn white" id="torGo">Download</button><button class="btn" id="torPick">Choose .torrent file</button>
       <input type="file" id="torFile" hidden accept=".torrent,application/x-bittorrent"></div>
     </div>
     <div class="ups" id="tors"></div>
-    <p class="note">Downloaded with the server's qBittorrent. When a torrent finishes, its audio files are moved into the library (sorted by tags, like uploads, with its cover picture) and the torrent is removed from qBittorrent. Other files in it (logs, scans, video) are deleted.</p>`
+    <p class="note">Downloaded with the server's qBittorrent. When a torrent finishes, its audio files are moved into the library (sorted by tags, like uploads, with its cover picture) and the torrent is removed from qBittorrent. Other files in it (logs, scans, video) are deleted.</p></div></div>`
   const drop = $('#drop'), input = $('#files')
   $('#pick').onclick = () => input.click()
   input.onchange = () => { enqueueUploads([...input.files]); input.value = '' }
   drop.ondragover = (e) => { e.preventDefault(); drop.classList.add('over') }
   drop.ondragleave = () => drop.classList.remove('over')
   drop.ondrop = (e) => { e.preventDefault(); drop.classList.remove('over'); enqueueUploads([...e.dataTransfer.files]) }
+  $('#f_upArtist').addEventListener('change', () => { $('#dlAlbums').outerHTML = datalists($('#f_upArtist').value).split('</datalist>')[1] + '</datalist>' })
   $('#rescan').onclick = async () => {
     toast('Scanning…')
-    try { const r = await post('rescan'); await loadLibrary(); toast(`${r.total} songs (${r.added} new, ${r.removed} gone)`) } catch (e) { toast(e.message) }
+    try { const r = await post('rescan'); await loadLibrary(); renderSide(); toast(`${r.total} songs (${r.added} new, ${r.removed} gone)`) } catch (e) { toast(e.message) }
   }
   for (const u of upQueue) $('#ups').append(u.el)
   const addTor = async (body) => {
@@ -227,17 +698,17 @@ async function loadTorrents() {
   try {
     const r = await api('torrents')
     const imported = r.torrents.filter((t) => t.state === 'imported').length
-    if (torImported != null && imported > torImported) { await loadLibrary(); toast('Torrent imported into the library') }
+    if (torImported != null && imported > torImported) { await loadLibrary(); renderSide(); toast('Torrent imported into the library') }
     torImported = imported
     box.innerHTML = (r.error ? `<p class="dim">${esc(r.error)}</p>` : '') + r.torrents.map((t) => {
       const pct = Math.round(t.progress * 100)
       const res = t.result
-      const msg = t.state === 'imported' ? `Added ${res.tracks} song${res.tracks === 1 ? '' : 's'}${res.skipped?.length ? ` · skipped ${res.skipped.length}` : ''}`
+      const msg = t.state === 'imported' ? `Added ${plural(res.tracks, 'song')}${res.skipped?.length ? ` · skipped ${res.skipped.length}` : ''}`
         : t.state === 'failed' ? esc(res?.error || 'failed')
         : t.state === 'importing' ? 'Moving into the library…'
         : `${pct}% · ${esc(TOR_STATE[t.state] || t.state)}${t.speed ? ` · ${bytes(t.speed)}/s` : ''}${t.seeds ? ` · ${t.seeds} seeds` : ''}${t.eta > 0 && t.eta < 8640000 ? ` · ${fmt(t.eta)} left` : ''}${t.size ? ` · ${bytes(t.size)}` : ''}`
       const cls = t.state === 'imported' ? 'ok' : t.state === 'failed' ? 'bad' : ''
-      const btn = t.state === 'importing' ? '' : `<button data-rm="${t.hash}" title="${t.progress < 1 ? 'Cancel and delete the download' : 'Clear from this list (songs stay)'}">✕</button>`
+      const btn = t.state === 'importing' ? '' : `<button class="iconbtn" data-rm="${t.hash}" title="${t.progress < 1 ? 'Cancel and delete the download' : 'Clear from this list (songs stay)'}">${icon('x')}</button>`
       return `<div class="up ${cls}"><div class="tor-row"><span>${esc(t.name)}</span>${btn}</div><div class="bar"><i style="width:${pct}%"></i></div><div class="msg">${msg}</div></div>`
     }).join('')
     box.querySelectorAll('[data-rm]').forEach((b) => b.onclick = async () => {
@@ -248,11 +719,13 @@ async function loadTorrents() {
 }
 
 function enqueueUploads(files) {
+  // the "File under" choice is taken when the files are added
+  const tags = { artist: $('#f_upArtist')?.value.trim() || '', album: $('#f_upAlbum')?.value.trim() || '', year: $('#f_upYear')?.value.trim() || '' }
   for (const f of files) {
     const el = document.createElement('div'); el.className = 'up'
-    el.innerHTML = `<div>${esc(f.name)} <span class="dim">${(f.size / 1e6).toFixed(1)} MB</span></div><div class="bar"><i></i></div><div class="msg">Waiting…</div>`
-    const u = { file: f, el }
-    upQueue.push(u); $('#ups')?.append(el)
+    const as = [tags.artist, tags.album].filter(Boolean).join(' / ')
+    el.innerHTML = `<div>${esc(f.name)} <span class="dim">${(f.size / 1e6).toFixed(1)} MB${as ? ' → ' + esc(as) : ''}</span></div><div class="bar"><i></i></div><div class="msg">Waiting…</div>`
+    upQueue.push({ file: f, el, tags }); $('#ups')?.append(el)
   }
   if (!uploading) runUploads()
 }
@@ -264,6 +737,7 @@ async function runUploads() {
     if (u.done) continue
     const msg = $('.msg', u.el), bar = $('.bar i', u.el)
     const id = Array.from(crypto.getRandomValues(new Uint8Array(12)), (b) => b.toString(16).padStart(2, '0')).join('')
+    const extra = Object.entries(u.tags).filter(([, v]) => v).map(([k, v]) => `&${k}=${encodeURIComponent(v)}`).join('')
     let off = 0, tries = 0
     try {
       while (true) {
@@ -271,16 +745,17 @@ async function runUploads() {
         msg.textContent = `Uploading… ${Math.round(off / u.file.size * 100)}%`
         let r
         try {
-          r = await api(`upload?id=${id}&name=${encodeURIComponent(u.file.name)}&offset=${off}&total=${u.file.size}`, { method: 'POST', body: u.file.slice(off, end) })
+          r = await api(`upload?id=${id}&name=${encodeURIComponent(u.file.name)}&offset=${off}&total=${u.file.size}${extra}`, { method: 'POST', body: u.file.slice(off, end) })
         } catch (e) {
-          if (++tries > 4 || /not an audio|bad upload|can't|no audio|send the picture/.test(e.message)) throw e
+          if (++tries > 4 || /not an audio|bad upload|can.t|no audio|no sound|send the picture|ffmpeg|could not/.test(e.message)) throw e
           await new Promise((res) => setTimeout(res, 1500 * tries)); continue
         }
         tries = 0
         off = r.got; bar.style.width = (off / u.file.size * 100) + '%'
         if (r.done) {
           added += r.tracks?.length || 0
-          msg.textContent = `Added ${r.tracks?.length || 0} song${r.tracks?.length === 1 ? '' : 's'}${r.tracks?.[0] ? ': ' + r.tracks[0].artist + ' – ' + r.tracks[0].album : ''}${r.skipped?.length ? ` · skipped ${r.skipped.length}: ${r.skipped.join('; ')}` : ''}`
+          const t0 = r.tracks?.[0]
+          msg.innerHTML = `Added ${plural(r.tracks?.length || 0, 'song')}${t0 ? `: <a class="linkbtn" href="${albumHref(t0.albumId)}">${esc(artistOf(t0))} – ${esc(t0.album)}</a>` : ''}${r.skipped?.length ? ` · skipped ${r.skipped.length}: ${esc(r.skipped.join('; '))}` : ''}`
           u.el.classList.add('ok'); break
         }
       }
@@ -288,7 +763,7 @@ async function runUploads() {
     u.done = true
   }
   uploading = false
-  if (added) { await loadLibrary(); if (!location.hash.startsWith('#/upload')) route(); toast(`${added} songs added`) }
+  if (added) { await loadLibrary(); renderSide(); if (!location.hash.startsWith('#/upload')) route(); toast(`${plural(added, 'song')} added`) }
 }
 
 // ---------- players ----------
@@ -334,8 +809,8 @@ const device = {
     mediaSession(t); render()
   },
   play(ids, start) { dev.queue = ids.slice(); dev.index = start || 0; this.load() },
-  add(ids) { const empty = !dev.queue.length; dev.queue.push(...ids); if (empty) { dev.index = 0; this.load() } else render() },
-  nextUp(ids) { if (!dev.queue.length) return this.play(ids, 0); dev.queue.splice(dev.index + 1, 0, ...ids); render() },
+  add(ids) { const empty = !dev.queue.length; dev.queue.push(...ids); if (empty) { dev.index = 0; this.load() } else render(true) },
+  nextUp(ids) { if (!dev.queue.length) return this.play(ids, 0); dev.queue.splice(dev.index + 1, 0, ...ids); render(true) },
   toggle() { if (!audio.src && dev.queue.length) return this.load(); audio.paused ? audio.play().catch((e) => toast(e.message)) : audio.pause() },
   advance(user) {
     if (!dev.queue.length) return false
@@ -345,12 +820,12 @@ const device = {
     if (dev.repeat === 'all') { dev.index = 0; return true }
     return false
   },
-  next() { if (this.advance(true)) this.load(); },
+  next() { if (this.advance(true)) this.load() },
   prev() { if (this.pos() > 3 || dev.index === 0) return this.seek(0); dev.index--; this.load() },
-  seek(pos) { if (dev.transcoded) this.load(pos, !audio.paused || true); else audio.currentTime = pos },
+  seek(pos) { if (dev.transcoded) this.load(pos, true); else audio.currentTime = pos },
   jump(i) { dev.index = i; this.load() },
-  remove(i) { const cur = i === dev.index; dev.queue.splice(i, 1); if (i < dev.index) dev.index--; if (cur) { if (dev.index >= dev.queue.length) { dev.index = Math.max(0, dev.queue.length - 1); audio.pause() } else this.load() } render(); route() },
-  clear() { dev.queue = []; dev.index = 0; audio.pause(); audio.removeAttribute('src'); render(); route() },
+  remove(i) { const cur = i === dev.index; dev.queue.splice(i, 1); if (i < dev.index) dev.index--; if (cur) { if (dev.index >= dev.queue.length) { dev.index = Math.max(0, dev.queue.length - 1); audio.pause() } else this.load() } render(true) },
+  clear() { dev.queue = []; dev.index = 0; audio.pause(); audio.removeAttribute('src'); render(true) },
   volume(v) { audio.volume = Math.pow(v / 100, 2); localStorage.setItem('devVol', v) },
   repeat() { dev.repeat = { off: 'all', all: 'one', one: 'off' }[dev.repeat]; render() },
   shuffle() { dev.shuffle = !dev.shuffle; render() },
@@ -358,13 +833,13 @@ const device = {
   playing() { return !audio.paused && !!audio.src },
 }
 audio.addEventListener('ended', () => { if (device.advance(false)) device.load(); else render() })
-audio.addEventListener('play', render)
-audio.addEventListener('pause', render)
+audio.addEventListener('play', () => render())
+audio.addEventListener('pause', () => render())
 audio.addEventListener('error', () => { if (audio.src) toast('This device cannot play that file') })
 
 const player = () => out === 'speaker' ? speaker : device
-function playList(ids, start) { player().play(ids, start); setTimeout(route, 300) }
-function addList(ids) { player().add(ids); toast(`Added ${ids.length} songs to the queue`) }
+function playList(ids, start) { player().play(ids, start) }
+function addList(ids) { player().add(ids); toast(`Added ${plural(ids.length, 'song')} to the queue`) }
 
 function mediaSession(t) {
   if (!('mediaSession' in navigator) || !t) return
@@ -375,13 +850,14 @@ function mediaSession(t) {
 
 // Switching output hands the queue and position over, so the song carries on where it was.
 async function setOut(o) {
+  closeMenu()
   if (o === out) return
   const wasPlaying = player().playing(), pos = player().pos()
   if (o === 'device' && spk?.queue?.length) {
-    dev.queue = spk.queue.slice(); dev.index = spk.index; dev.repeat = spk.repeat; dev.shuffle = spk.shuffle
+    dev.queue = spk.queue.filter((id) => byId[id]); dev.index = Math.max(0, dev.queue.indexOf(spk.queue[spk.index])); dev.repeat = spk.repeat; dev.shuffle = spk.shuffle
     if (wasPlaying) await speaker.cmd({ action: 'pause' })
     out = o; localStorage.setItem('out', o)
-    if (wasPlaying) device.load(pos, true); else render()
+    if (wasPlaying) device.load(pos, true); else render(true)
   } else if (o === 'speaker' && dev.queue.length && wasPlaying) {
     audio.pause()
     out = o; localStorage.setItem('out', o)
@@ -392,11 +868,13 @@ async function setOut(o) {
     out = o; localStorage.setItem('out', o)
   }
   if (o === 'speaker') pollSpeaker()
-  $('#vol').value = o === 'speaker' ? (spk?.volume ?? 60) : (localStorage.getItem('devVol') ?? 80)
-  render(); if (location.hash.startsWith('#/queue')) route()
+  $('#vol').value = o === 'speaker' ? (spk?.volume ?? 60) : (localStorage.getItem('devVol') ?? 80); fill($('#vol'))
+  toast(o === 'speaker' ? 'Playing on the Speaker' : 'Playing on this device')
+  render(true)
 }
-$('#oSpeaker').onclick = () => setOut('speaker')
-$('#oDevice').onclick = () => setOut('device')
+$('#bDev').onclick = (e) => { e.stopPropagation(); const m = $('#devMenu'); $('#menu').hidden = true; m.hidden = !m.hidden }
+$('#connect').onclick = (e) => { e.stopPropagation(); $('#devMenu').hidden = false }
+$$('#devMenu [data-out]').forEach((b) => b.onclick = () => setOut(b.dataset.out))
 
 // ---------- bar ----------
 $('#bPlay').onclick = () => player().toggle()
@@ -404,43 +882,108 @@ $('#bNext').onclick = () => player().next()
 $('#bPrev').onclick = () => player().prev()
 $('#bRepeat').onclick = () => player().repeat()
 $('#bShuffle').onclick = () => player().shuffle()
-$('#vol').oninput = (e) => player().volume(+e.target.value)
+const fill = (r) => r.style.setProperty('--p', (r.value / r.max * 100) + '%')
+$('#vol').oninput = (e) => { fill(e.target); player().volume(+e.target.value) }
 const seek = $('#seek')
-seek.addEventListener('input', () => { dragging = true; const t = curTrack(); if (t) $('#tCur').textContent = fmt(seek.value / 1000 * t.duration) })
+seek.addEventListener('input', () => { dragging = true; fill(seek); const t = curTrack(); if (t) $('#tCur').textContent = fmt(seek.value / 1000 * t.duration) })
 seek.addEventListener('change', () => { dragging = false; const t = curTrack(); if (t) player().seek(seek.value / 1000 * t.duration) })
+let npOpen = localStorage.getItem('np') !== '0'
+$('#bNp').onclick = () => { npOpen = !npOpen; localStorage.setItem('np', npOpen ? '1' : '0'); render(true) }
 
-let lastTrack = null
-function render() {
-  const t = curTrack(), p = player()
-  $('#oSpeaker').classList.toggle('on', out === 'speaker'); $('#oDevice').classList.toggle('on', out === 'device')
-  $('#bPlay').textContent = p.playing() ? '⏸' : '▶'
+// keys: space plays / pauses, ctrl+arrows skip
+document.addEventListener('keydown', (e) => {
+  if (e.target.closest('input,textarea,dialog,button,a') || $('#app').hidden) return
+  if (e.code === 'Space') { e.preventDefault(); player().toggle() }
+  else if ((e.ctrlKey || e.metaKey) && e.key === 'ArrowRight') player().next()
+  else if ((e.ctrlKey || e.metaKey) && e.key === 'ArrowLeft') player().prev()
+})
+
+let last = { id: null, playing: null, q: '' }
+// render updates the bar, the Now playing panel, and the open page when the song, the play state or the queue changed
+function render(force) {
+  const t = curTrack(), p = player(), playing = p.playing()
+  $$('#devMenu [data-out]').forEach((b) => b.classList.toggle('on', b.dataset.out === out))
+  $('#bDev').classList.toggle('on', out === 'speaker')
+  document.body.classList.toggle('conn', out === 'speaker')
+  $('#connect').hidden = out !== 'speaker'
+  $('#bPlay use').setAttribute('href', playing ? '#i-pause' : '#i-play')
+  $('#bPlay').title = playing ? 'Pause' : 'Play'
   const rep = out === 'speaker' ? spk?.repeat : dev.repeat, shuf = out === 'speaker' ? spk?.shuffle : dev.shuffle
-  $('#bRepeat').classList.toggle('act', rep && rep !== 'off'); $('#bRepeat').classList.toggle('one', rep === 'one')
+  $('#bRepeat').classList.toggle('act', !!rep && rep !== 'off'); $('#bRepeat').classList.toggle('one', rep === 'one')
   $('#bShuffle').classList.toggle('act', !!shuf)
-  if ((t?.id || null) !== lastTrack) {
-    lastTrack = t?.id || null
+  $('#bNp').classList.toggle('act', npOpen)
+  $('#bQueue').classList.toggle('act', view.tab === 'queue')
+  const q = (out === 'speaker' ? spk?.queue || [] : dev.queue).join(',') + '|' + (out === 'speaker' ? spk?.index : dev.index)
+  const changed = force || (t?.id || null) !== last.id || playing !== last.playing || q !== last.q
+  if ((t?.id || null) !== last.id || force) {
+    const lib = t && byId[t.id]
     $('#nowTitle').textContent = t ? t.title : 'Nothing playing'
-    $('#nowSub').innerHTML = t ? `${esc(t.artist)} · ${badge(t)}` : (out === 'speaker' ? 'Plays on the Stanmore (3.5 mm jack)' : 'Plays here')
-    const c = $('#nowCover'); if (t) c.src = cover(t.id); else c.removeAttribute('src')
-    document.title = t ? `${t.title} – ${t.artist}` : 'Music'
-    document.querySelectorAll('table.tracks').length && !location.hash.startsWith('#/upload') && route()
+    $('#nowTitle').href = lib ? albumHref(t.albumId) : '#/queue'
+    $('#nowSub').innerHTML = t ? `<span>${lib ? artistLinks(t.artist) : esc(t.artist)}</span>${badge(t)}` : `<span>${out === 'speaker' ? 'Plays on the Stanmore (3.5 mm jack)' : 'Plays here'}</span>`
+    const c = $('#nowCover'); if (lib) c.src = cover(t.id); else c.removeAttribute('src')
+    document.title = t ? `${t.title} • ${t.artist}` : 'Music'
   }
-  if (out === 'speaker' && spk?.error) $('#nowSub').textContent = '⚠ ' + spk.error
+  if (out === 'speaker' && spk?.error) $('#nowSub').innerHTML = `<span class="warn">⚠ ${esc(spk.error)}</span>`
+  if (changed) {
+    last = { id: t?.id || null, playing, q }
+    renderNp(t)
+    // redraw the open page (play buttons, the playing row) unless the person is typing or has a dialog open
+    if (!$('#dlg').open && !location.hash.startsWith('#/upload') && document.activeElement?.tagName !== 'INPUT') {
+      const st = $('#main').scrollTop
+      route(); $('#main').scrollTop = st
+    } else renderSide()
+  }
   tick()
 }
 function tick() {
   const t = curTrack(), pos = player().pos(), dur = t?.duration || 0
-  if (!dragging) { seek.value = dur ? Math.min(1000, pos / dur * 1000) : 0; $('#tCur').textContent = fmt(pos) }
+  if (!dragging) { seek.value = dur ? Math.min(1000, pos / dur * 1000) : 0; $('#tCur').textContent = fmt(Math.min(pos, dur || pos)); fill(seek) }
   $('#tDur').textContent = fmt(dur)
 }
 setInterval(tick, 500)
 
+// the right-hand panel, like Spotify's Now playing view
+function renderNp(t) {
+  const box = $('#np')
+  box.hidden = !npOpen || !t
+  if (box.hidden) return
+  const lib = byId[t.id]
+  const a = lib && albums.get(t.albumId)
+  const ar = lib && findArtist(splitArtists(t.artist)[0] || artistOf(t))
+  const q = out === 'speaker' ? spk?.queue || [] : dev.queue, idx = out === 'speaker' ? spk?.index ?? 0 : dev.index
+  const nextT = q[idx + 1] && (byId[q[idx + 1]] || spk?.ext?.[q[idx + 1]])
+  const khz = t.rate ? `${(t.rate / 1000).toFixed(t.rate % 1000 ? 1 : 0)} kHz` : ''
+  $('#npBody').innerHTML = `<div class="nph">${a ? `<a href="${albumHref(a.id)}">${esc(a.title)}</a>` : '<span>Now playing</span>'}<button class="iconbtn" id="npX" aria-label="Hide Now playing view">${icon('x')}</button></div>
+    <div class="npcover">${lib ? coverImg(t.id) : ph()}</div>
+    <div class="npt">${lib ? `<a href="${albumHref(t.albumId)}">${esc(t.title)}</a>` : esc(t.title)}</div>
+    <div class="npa">${lib ? artistLinks(t.artist) : esc(t.artist)}</div>
+    ${ar ? `<div class="npcard"><div class="npart" id="npArt"><span>About the artist</span></div><div class="cb" style="padding-top:12px"><div style="font-weight:700;font-size:16px"><a href="${artistHref(ar.name)}">${esc(ar.name)}</a></div><div class="dim">${plural(ar.tracks.length, 'song')} · ${plural(ar.albums.length, 'release')} in your library</div></div></div>` : ''}
+    <div class="npcard"><div class="cardh">Credits${lib ? `<a href="#" id="npEdit">Edit</a>` : ''}</div><div class="cb">
+      ${t.album ? `<div class="cred"><span>Album</span><span>${esc(t.album)}${t.year ? ' (' + t.year + ')' : ''}</span></div>` : ''}
+      ${t.albumArtist && t.albumArtist !== t.artist ? `<div class="cred"><span>Album artist</span><span>${esc(t.albumArtist)}</span></div>` : ''}
+      ${t.no ? `<div class="cred"><span>Track</span><span>${t.disc > 1 ? t.disc + '-' : ''}${t.no}</span></div>` : ''}
+      ${t.genre ? `<div class="cred"><span>Genre</span><span>${esc(t.genre)}</span></div>` : ''}
+      ${t.codec ? `<div class="cred"><span>Format</span><span>${badge(t)}</span></div><div class="cred"><span>Quality</span><span>${[t.bits ? t.bits + '-bit' : '', khz, t.bitrate ? t.bitrate + ' kbps' : ''].filter(Boolean).join(' · ')}</span></div>` : ''}
+      ${t.size ? `<div class="cred"><span>Size</span><span>${bytes(t.size)}</span></div>` : ''}
+      ${t.path ? `<div class="cred"><span>File</span><span style="font-size:12px">${esc(t.path)}</span></div>` : ''}
+    </div></div>
+    ${nextT ? `<div class="npcard"><div class="cardh">Next in queue<a href="#/queue">Open queue</a></div><div class="cb"><div class="nq" id="npNext"><div class="im">${byId[nextT.id] ? coverImg(nextT.id) : ph()}</div><div><div class="t1">${esc(nextT.title)}</div><div class="t2">${esc(nextT.artist)}</div></div></div></div></div>` : ''}`
+  $('#npX').onclick = () => { npOpen = false; localStorage.setItem('np', '0'); render(true) }
+  if ($('#npEdit')) $('#npEdit').onclick = (e) => { e.preventDefault(); editSongs([lib]) }
+  if ($('#npNext')) $('#npNext').onclick = () => player().jump(idx + 1)
+  if (ar) {
+    const el = $('#npArt'), fb = cover(ar.albums[0]?.tracks[0].id || t.id), im = new Image()
+    im.onload = () => { el.style.backgroundImage = `url("${im.src}")` }
+    im.onerror = () => { if (im.src !== new URL(fb, location.href).href) im.src = fb }
+    im.src = artistSrc(ar.name)
+  }
+}
+
 async function pollSpeaker() {
   try {
     const s = await api('speaker')
-    const changed = !spk || s.track?.id !== spk.track?.id || s.state !== spk.state || s.queue.length !== spk.queue.length || s.repeat !== spk.repeat || s.shuffle !== spk.shuffle || s.error !== spk.error
     spk = s; spkAt = performance.now()
-    if (out === 'speaker') { if (document.activeElement !== $('#vol')) $('#vol').value = s.volume; if (changed) { render(); if (location.hash.startsWith('#/queue')) route() } }
+    if (out === 'speaker') { if (document.activeElement !== $('#vol')) { $('#vol').value = s.volume; fill($('#vol')) } render() }
   } catch {}
 }
 setInterval(() => { if (out === 'speaker' && !document.hidden && !$('#app').hidden) pollSpeaker() }, 1500)
@@ -448,14 +991,14 @@ document.addEventListener('visibilitychange', () => { if (!document.hidden && ou
 
 // ---------- start ----------
 async function start() {
-  $('#login').hidden = true; $('#app').hidden = false; $('#bar').hidden = false
+  $('#login').hidden = true; $('#app').hidden = false; $('#bar').hidden = false; $('#tabs').hidden = false
   try { Object.assign(dev, JSON.parse(localStorage.getItem('dev') || '{}')) } catch {}
   await Promise.all([loadLibrary(), pollSpeaker()])
   dev.queue = dev.queue.filter((id) => byId[id]); if (dev.index >= dev.queue.length) dev.index = 0
   device.volume(+(localStorage.getItem('devVol') ?? 80))
-  $('#vol').value = out === 'speaker' ? (spk?.volume ?? 60) : (localStorage.getItem('devVol') ?? 80)
+  $('#vol').value = out === 'speaker' ? (spk?.volume ?? 60) : (localStorage.getItem('devVol') ?? 80); fill($('#vol'))
   if (out === 'device' && dev.queue.length) mediaSession(byId[dev.queue[dev.index]])
-  render(); route()
+  route(); render(true)
   if (scanning) setTimeout(async function again() { await loadLibrary(); route(); if (scanning) setTimeout(again, 3000) }, 3000)
 }
 
