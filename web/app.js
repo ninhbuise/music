@@ -2,6 +2,10 @@
 // Music: library + two players. "Speaker" = the server's queue, played on its 3.5 mm jack (the Stanmore);
 // "This device" = an <audio> element here (on a phone: Bluetooth to the Stanmore).
 
+// 812 KB, 9.4 MB, 1.21 GB
+const bytes = (b) => b >= 1e9 ? `${(b / 1e9).toFixed(2)} GB` : b >= 1e6 ? `${(b / 1e6).toFixed(1)} MB` : `${Math.max(1, Math.round(b / 1e3))} KB`
+const TOR_STATE = { downloading: 'Downloading', forcedDL: 'Downloading', metaDL: 'Getting info', stalledDL: 'Waiting for peers', queuedDL: 'Queued', pausedDL: 'Paused', stoppedDL: 'Paused', checkingDL: 'Checking', checkingResumeData: 'Checking', allocating: 'Allocating', moving: 'Moving', error: 'Error', missingFiles: 'Files missing' }
+
 const API = '/music/api/'
 const $ = (s, el = document) => el.querySelector(s)
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]))
@@ -116,7 +120,7 @@ function viewAlbum(v, id) {
   const size = a.tracks.reduce((s, t) => s + t.size, 0)
   v.innerHTML = `<div class="ahead"><div class="cover">${coverImg(a.tracks[0].id)}</div><div>
       <h1>${esc(a.title)}</h1><div>${esc(a.artist)}${a.year ? ' · ' + a.year : ''}</div>
-      <div class="dim" style="margin-top:4px">${a.tracks.length} songs · ${fmt(total)} · ${(size / 1e9).toFixed(2)} GB · ${badge(a.tracks[0])}</div>
+      <div class="dim" style="margin-top:4px">${a.tracks.length} songs · ${fmt(total)} · ${bytes(size)} · ${badge(a.tracks[0])}</div>
       <div class="btns"><button class="primary" id="aPlay">▶ Play</button><button id="aShuf">⤮ Shuffle</button><button id="aAdd">+ Queue</button></div>
     </div></div>${trackTable(a.tracks, { del: true })}`
   $('#aPlay').onclick = () => playList(a.tracks.map((t) => t.id), 0)
@@ -231,7 +235,7 @@ async function loadTorrents() {
       const msg = t.state === 'imported' ? `Added ${res.tracks} song${res.tracks === 1 ? '' : 's'}${res.skipped?.length ? ` · skipped ${res.skipped.length}` : ''}`
         : t.state === 'failed' ? esc(res?.error || 'failed')
         : t.state === 'importing' ? 'Moving into the library…'
-        : `${pct}% · ${esc(t.state)}${t.speed ? ` · ${(t.speed / 1e6).toFixed(1)} MB/s` : ''}${t.seeds ? ` · ${t.seeds} seeds` : ''}${t.eta > 0 && t.eta < 8640000 ? ` · ${fmt(t.eta)} left` : ''}${t.size ? ` · ${(t.size / 1e9).toFixed(2)} GB` : ''}`
+        : `${pct}% · ${esc(TOR_STATE[t.state] || t.state)}${t.speed ? ` · ${bytes(t.speed)}/s` : ''}${t.seeds ? ` · ${t.seeds} seeds` : ''}${t.eta > 0 && t.eta < 8640000 ? ` · ${fmt(t.eta)} left` : ''}${t.size ? ` · ${bytes(t.size)}` : ''}`
       const cls = t.state === 'imported' ? 'ok' : t.state === 'failed' ? 'bad' : ''
       const btn = t.state === 'importing' ? '' : `<button data-rm="${t.hash}" title="${t.progress < 1 ? 'Cancel and delete the download' : 'Clear from this list (songs stay)'}">✕</button>`
       return `<div class="up ${cls}"><div class="tor-row"><span>${esc(t.name)}</span>${btn}</div><div class="bar"><i style="width:${pct}%"></i></div><div class="msg">${msg}</div></div>`
