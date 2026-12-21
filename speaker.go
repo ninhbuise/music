@@ -1,9 +1,12 @@
 package main
 
 import (
+	"context"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"hash/fnv"
 	"io"
 	"log"
 	"math"
@@ -11,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -35,6 +39,8 @@ type Speaker struct {
 	repeat  string // "off", "all", "one"
 	shuffle bool
 	errMsg  string
+	ended   bool // the queue played to its end (or was skipped past it), not stopped by someone
+	skipped int  // streams in a row that would not play
 
 	gen     int           // bumped to stop the running playback
 	done    chan struct{} // closed when the running playback goroutine ends
@@ -47,12 +53,14 @@ type Speaker struct {
 type SpeakerState struct {
 	State   string   `json:"state"`
 	Queue   []string `json:"queue"`
+	Rev     string   `json:"rev"` // changes with the queue: GET ?have=<rev> leaves out queue and ext
 	Index   int      `json:"index"`
 	Pos     float64  `json:"pos"`
 	Volume  int      `json:"volume"`
 	Repeat  string   `json:"repeat"`
 	Shuffle bool     `json:"shuffle"`
 	Error   string   `json:"error,omitempty"`
+	Ended   bool     `json:"ended,omitempty"` // stopped because the queue ran out
 	Track   *Track   `json:"track,omitempty"`
 	// Ext describes the queued ids that are streams, not library files.
 	Ext map[string]*Track `json:"ext,omitempty"`
@@ -105,10 +113,18 @@ func (s *Speaker) State() SpeakerState {
 }
 
 func (s *Speaker) stateLocked() SpeakerState {
-	st := SpeakerState{State: s.state, Queue: append([]string{}, s.queue...), Index: s.index, Pos: s.curPos(), Volume: s.volume, Repeat: s.repeat, Shuffle: s.shuffle, Error: s.errMsg}
+	st := SpeakerState{State: s.state, Queue: append([]string{}, s.queue...), Index: s.index, Pos: s.curPos(), Volume: s.volume, Repeat: s.repeat, Shuffle: s.shuffle, Error: s.errMsg, Ended: s.ended}
 	if s.index >= 0 && s.index < len(s.queue) {
 		st.Track = s.get(s.queue[s.index])
 	}
+	h := fnv.New64a()
+	for _, id := range s.queue {
+		io.WriteString(h, id+"\n")
+		if t := s.ext[id]; t != nil {
+			io.WriteString(h, t.Title+"\n") // "describe" may name it later
+		}
+	}
+	st.Rev = strconv.FormatUint(h.Sum64(), 36)
 	for _, id := range s.queue {
 		if t := s.ext[id]; t != nil {
 			if st.Ext == nil {
@@ -174,7 +190,7 @@ func (s *Speaker) startLocked() {
 		s.state = "stopped"
 		return
 	}
-	s.errMsg = ""
+	s.errMsg, s.ended = "", false
 	s.state = "playing"
 	s.gen++
 	gen := s.gen
@@ -200,14 +216,23 @@ func (s *Speaker) run(gen int, t *Track, from float64, done chan struct{}) {
 	s.done = nil
 	if err != nil {
 		log.Printf("speaker: %s%s: %v", t.Path, t.Source, err)
+		// a video that is blocked or gone must not end a whole playlist; three in a row means YouTube itself fails
+		if errors.Is(err, errStream) && s.skipped < 2 && len(s.queue) > 1 && s.advanceLocked(true) {
+			s.skipped++
+			s.pos = 0
+			s.startLocked()
+			s.persist()
+			return
+		}
+		s.skipped = 0
 		s.errMsg = err.Error()
 		s.state = "stopped"
 		s.persist()
 		return
 	}
-	s.pos = 0
+	s.pos, s.skipped = 0, 0
 	if !s.advanceLocked(false) {
-		s.state = "stopped"
+		s.state, s.ended = "stopped", true
 		s.persist()
 		return
 	}
@@ -261,7 +286,9 @@ func (s *Speaker) play(gen int, t *Track, from float64) error {
 	var fetchErr limitedBuf
 	if t.Source != "" {
 		input = "pipe:0"
-		fetch = exec.Command(ytdlp(), "-f", "bestaudio/best", "--no-playlist", "--no-warnings", "-q", "-o", "-", t.Source)
+		var done func()
+		fetch, done = ytSound(context.Background(), t.Source)
+		defer done()
 		fetch.Stderr = &fetchErr
 	} else {
 		args = append(args, "-nostdin")
@@ -360,13 +387,16 @@ func (s *Speaker) play(gen int, t *Track, from float64) error {
 		return werr
 	}
 	if derr != nil {
-		if fetch != nil && fetchErr.String() != "" {
-			return fmt.Errorf("yt-dlp: %s", short(fetchErr.String()))
+		if fetch != nil {
+			return fmt.Errorf("%w: %s", errStream, short(first(fetchErr.String(), decErr.String(), derr.Error())))
 		}
 		return fmt.Errorf("ffmpeg: %v %s", derr, short(decErr.String()))
 	}
 	return nil
 }
+
+// errStream: a stream gave no sound (blocked, removed, YouTube down), so the queue may go on without it.
+var errStream = errors.New("yt-dlp")
 
 // short keeps an error readable (no 1 KB signed URLs in the UI).
 func short(msg string) string {
@@ -380,16 +410,19 @@ func short(msg string) string {
 	return msg
 }
 
-func ytdlp() string {
-	if p, err := exec.LookPath("yt-dlp"); err == nil {
+func ytdlp() string { return localBin("yt-dlp") }
+
+// localBin finds a program on PATH or in ~/.local/bin (not on a systemd unit's PATH).
+func localBin(name string) string {
+	if p, err := exec.LookPath(name); err == nil {
 		return p
 	}
 	if h, err := os.UserHomeDir(); err == nil {
-		if p := filepath.Join(h, ".local/bin/yt-dlp"); fileExists(p) {
+		if p := filepath.Join(h, ".local/bin", name); fileExists(p) {
 			return p
 		}
 	}
-	return "yt-dlp"
+	return name
 }
 
 func fileExists(p string) bool { _, err := os.Stat(p); return err == nil }
@@ -421,9 +454,9 @@ func (l *limitedBuf) String() string { l.mu.Lock(); defer l.mu.Unlock(); return 
 type Command struct {
 	Action  string   `json:"action"`
 	IDs     []string `json:"ids"`     // play / add
-	Streams []Stream `json:"streams"` // play / add: songs from outside the library, after ids
+	Streams []Stream `json:"streams"` // play / add: songs from outside the library: where ids names them, else after ids
 	Start   int      `json:"start"`   // play: which of ids to start with
-	Pos     float64  `json:"pos"`     // seek
+	Pos     float64  `json:"pos"`     // seek; play: where to start in the song
 	Volume  *int     `json:"volume"`  // volume
 	Delta   int      `json:"delta"`   // volume: relative
 	Index   int      `json:"index"`   // jump / remove
@@ -434,12 +467,25 @@ type Command struct {
 func (s *Speaker) Do(c Command) (SpeakerState, error) {
 	s.mu.Lock()
 	defer func() { s.persist(); s.mu.Unlock() }()
+	if c.Action == "describe" { // a playing stream's title or length, known only after it started
+		for _, x := range c.Streams {
+			if t := s.ext[x.ID]; t != nil {
+				d := *t // others may be reading the old one
+				d.Title, d.Artist, d.Duration = first(x.Title, d.Title), first(x.Artist, d.Artist), x.Duration
+				s.ext[x.ID] = &d
+			}
+		}
+		return s.stateLocked(), nil
+	}
+	named := slices.Clone(c.IDs)
 	for _, x := range c.Streams {
 		if x.ID == "" || x.Source == "" || s.lib.Get(x.ID) != nil {
 			continue
 		}
 		s.ext[x.ID] = &Track{ID: x.ID, Title: x.Title, Artist: x.Artist, Album: x.Album, Duration: x.Duration, Codec: "stream", Rate: 48000, Channels: 2, Source: x.Source, Art: x.Art}
-		c.IDs = append(c.IDs, x.ID)
+		if !slices.Contains(named, x.ID) {
+			c.IDs = append(c.IDs, x.ID)
+		}
 	}
 	valid := func(ids []string) []string {
 		var out []string
@@ -457,7 +503,7 @@ func (s *Speaker) Do(c Command) (SpeakerState, error) {
 			return s.stateLocked(), fmt.Errorf("nothing to play")
 		}
 		s.stopLocked()
-		s.queue, s.index, s.pos = ids, 0, 0
+		s.queue, s.index, s.pos = ids, 0, math.Max(0, c.Pos)
 		if c.Start > 0 && c.Start < len(ids) {
 			s.index = c.Start
 		}
@@ -494,14 +540,14 @@ func (s *Speaker) Do(c Command) (SpeakerState, error) {
 		}
 	case "stop":
 		s.stopLocked()
-		s.state, s.pos = "stopped", 0
+		s.state, s.pos, s.ended = "stopped", 0, false
 	case "next":
 		s.stopLocked()
 		s.pos = 0
 		if s.advanceLocked(true) {
 			s.startLocked()
 		} else {
-			s.state = "stopped"
+			s.state, s.ended = "stopped", true
 		}
 	case "prev":
 		p := s.curPos()
@@ -550,7 +596,7 @@ func (s *Speaker) Do(c Command) (SpeakerState, error) {
 		}
 	case "clear":
 		s.stopLocked()
-		s.queue, s.index, s.pos, s.state = nil, 0, 0, "stopped"
+		s.queue, s.index, s.pos, s.state, s.ended = nil, 0, 0, "stopped", false
 	case "volume":
 		v := s.volume + c.Delta
 		if c.Volume != nil {

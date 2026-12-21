@@ -19,7 +19,9 @@ const TOR_STATE = { downloading: 'Downloading', forcedDL: 'Downloading', metaDL:
 let tracks = [], byId = {}, albums = new Map(), artists = new Map(), scanning = false
 let out = localStorage.getItem('out') || 'speaker'
 let spk = null, spkAt = 0
-const dev = { queue: [], index: 0, repeat: 'off', shuffle: false, off: 0, transcoded: false }
+const dev = { queue: [], index: 0, repeat: 'off', shuffle: false, off: 0, transcoded: false, ext: {} }
+// a queued song: a library file, or a stream (YouTube / Spotify) that only the queue knows
+const songOf = (id) => byId[id] || dev.ext[id] || spk?.ext?.[id]
 const audio = $('#audio')
 let dragging = false, coverV = 0
 
@@ -112,7 +114,10 @@ function badge(t) {
 // ---------- pictures ----------
 const cover = (id) => id ? `${API}cover/${id}${coverV ? '?v=' + coverV : ''}` : ''
 const ph = () => `<div class="ph">${icon('note')}</div>`
-const coverImg = (id) => id && byId[id] ? `<img class="cvimg" src="${cover(id)}" alt="" loading="lazy">` : ph()
+const coverImg = (id) => {
+  const src = byId[id] ? cover(id) : id && songOf(id)?.art
+  return src ? `<img class="cvimg" src="${esc(src)}" alt="" loading="lazy">` : ph()
+}
 const artistSrc = (name) => `${API}artist/image?name=${encodeURIComponent(name)}${coverV ? '&v=' + coverV : ''}`
 const artistImg = (ar) => `<img class="cvimg" src="${artistSrc(ar.name)}" data-fb="${esc(ar.albums[0]?.tracks[0]?.id || ar.tracks[0]?.id || '')}" alt="" loading="lazy">`
 // a missing picture: an artist falls back to one of their covers, then a ♪ (no inline handlers: the CSP forbids them)
@@ -394,17 +399,70 @@ function viewSongs(v) {
 function viewQueue(v) {
   const q = out === 'speaker' ? (spk?.queue || []) : dev.queue
   const idx = out === 'speaker' ? spk?.index ?? 0 : dev.index
-  const get = (id) => byId[id] || spk?.ext?.[id]
-  const cur = q[idx] && get(q[idx])
-  const next = q.slice(idx + 1).map((id, i) => ({ t: get(id), i: idx + 1 + i })).filter((x) => x.t)
-  v.innerHTML = `<div class="pad"><div class="sech" style="margin-top:8px"><h2 style="font-size:32px">Queue</h2>${q.length ? '<button class="btn" id="qClear">Clear queue</button>' : ''}</div>
+  const cur = q[idx] && songOf(q[idx])
+  const next = q.slice(idx + 1).map((id, i) => ({ t: songOf(id), i: idx + 1 + i })).filter((x) => x.t)
+  v.innerHTML = `<div class="pad"><div class="sech" style="margin-top:8px"><h2 style="font-size:32px">Queue</h2><div class="qbtns"><button class="btn" id="qYt">${icon('plus')}Add from YouTube</button>${q.length ? '<button class="btn" id="qClear">Clear queue</button>' : ''}</div></div>
     <p class="dim" style="margin-top:-4px">Playing on ${out === 'speaker' ? 'the Speaker (Stanmore)' : 'this device'}</p>
-    ${cur ? `<h3 class="dim" style="margin:22px 0 8px">Now playing</h3><div id="qNow"></div>` : '<div class="empty"><h2>The queue is empty</h2><p>Pick an album or a song.</p></div>'}
+    ${cur ? `<h3 class="dim" style="margin:22px 0 8px">Now playing</h3><div id="qNow"></div>` : '<div class="empty"><h2>The queue is empty</h2><p>Pick an album or a song, or add a YouTube playlist.</p></div>'}
     ${next.length ? `<h3 class="dim" style="margin:26px 0 8px">Next up</h3><div id="qNext"></div>` : ''}</div>`
+  $('#qYt').onclick = addYouTube
   if (q.length) $('#qClear').onclick = () => player().clear()
   if (cur) trackList($('#qNow'), [cur], { cover: true, head: false, queue: [idx] })
   if (next.length) trackList($('#qNext'), next.map((x) => x.t), { cover: true, head: false, queue: next.map((x) => x.i) })
 }
+
+// a YouTube playlist (or one video) goes to the end of the queue; it starts playing when nothing else is
+function addYouTube() {
+  dialog('Add from YouTube', `${field('yt', 'Playlist or video link', '', { ph: 'https://www.youtube.com/playlist?list=…' })}
+    <p class="hint">Works with public and unlisted YouTube and YouTube Music playlists. For private ones, connect your account under Devices → YouTube.</p>`, async (f) => {
+    const link = f.elements.yt.value.trim()
+    if (!link) throw new Error('Paste a link first')
+    const r = await api('youtube?url=' + encodeURIComponent(link))
+    $('#dlg').close() // first: an open dialog keeps the page from redrawing
+    if (!await player().add(r.songs.map((s) => s.id), r.songs)) return // the player said why
+    toast(r.more ? `Added the first ${r.songs.length}${r.total > r.songs.length ? ` of ${r.total}` : ''} songs of “${r.title}”` : r.songs.length > 1 ? `Added ${plural(r.songs.length, 'song')} from “${r.title}”` : `Added “${r.songs[0].title}”`)
+  }, { saveLabel: 'Add to queue', busy: 'Getting the songs…' })
+}
+
+// the owner's YouTube: a phone linked by code casts to the speaker (youtube-cast/), and an account (cookies.txt)
+// gives private playlists and Premium sound (ytaccount.go)
+function youTubeSetup() {
+  closeMenu()
+  dialog('YouTube', `<h4 class="yth">Cast from your phone</h4>
+    <p class="hint" id="ytCast">Checking…</p>
+    <div class="ytcode" id="ytCode" hidden></div>
+    <div class="ytrow"><button type="button" class="btn" id="ytLink">Show a link code</button><button type="button" class="btn" id="ytUnlink">Unlink all phones</button></div>
+    <h4 class="yth">Your account (optional)</h4>
+    <p class="hint" id="ytAcc">Checking…</p>
+    <div class="ytrow"><button type="button" class="btn" id="ytPick">Choose cookies.txt</button><button type="button" class="btn" id="ytOff" hidden>Disconnect</button><input type="file" id="ytFile" accept=".txt,text/plain" hidden></div>`, () => {}, { saveLabel: 'Done' })
+  const on = (id, busy, fn) => { const b = $(id); b.onclick = async () => { const was = b.textContent; b.disabled = true; b.textContent = busy; $('#dErr').textContent = ''; try { await fn() } catch (e) { if ($('#dErr')) $('#dErr').textContent = e.message } b.disabled = false; b.textContent = was } }
+  const cast = () => api('cast').then((c) => { if ($('#ytCast')) $('#ytCast').textContent = c.phones.length ? `Connected now: ${c.phones.join(', ')}.` : `Link your phone once, then “${c.name}” is in the YouTube app's Cast list. Only phones linked with a code from this page can use it.` }).catch((e) => { if ($('#ytCast')) $('#ytCast').textContent = e.message })
+  const account = () => api('youtube/account').then((a) => {
+    if (!$('#ytAcc')) return
+    $('#ytAcc').textContent = a.on ? 'Connected: private playlists open, and Premium sound is used when YouTube offers it.' : 'For private playlists and Premium sound. In a private window, sign in to YouTube, export its cookies.txt, then close the window. YouTube may limit or ban an account used this way.'
+    $('#ytOff').hidden = !a.on
+  }).catch((e) => { if ($('#ytAcc')) $('#ytAcc').textContent = e.message })
+  on('#ytLink', 'Getting a code…', async () => {
+    const { code } = await post('cast/code')
+    $('#ytCode').hidden = false
+    $('#ytCode').innerHTML = `<b>${esc(code.replace(/\D/g, '').replace(/(\d{3})(?=\d)/g, '$1 '))}</b><span>YouTube app → profile picture → Settings → General → Watch on TV → Enter TV code. It works for about 5 minutes.</span>`
+  })
+  on('#ytUnlink', 'Unlinking…', async () => {
+    if (!confirm('Unlink every phone? Each one needs a new code to cast again.')) return
+    await post('cast/unlink'); $('#ytCode').hidden = true; toast('Every phone is unlinked')
+  })
+  on('#ytOff', 'Disconnecting…', async () => { await api('youtube/account', { method: 'DELETE' }); await account() })
+  $('#ytPick').onclick = () => $('#ytFile').click()
+  $('#ytFile').onchange = async (e) => {
+    const f = e.target.files[0]; e.target.value = ''
+    if (!f) return
+    $('#dErr').textContent = ''; $('#ytAcc').textContent = 'Checking the sign-in with YouTube…'
+    try { await api('youtube/account', { method: 'POST', body: f }); toast('YouTube account connected') } catch (err) { if ($('#dErr')) $('#dErr').textContent = err.message }
+    account()
+  }
+  cast(); account()
+}
+$('#bYt').onclick = youTubeSetup
 
 // ---------- track lists ----------
 // selection: Ctrl/Cmd click toggles, Shift click extends, then the blue bar edits / queues / deletes them together
@@ -445,7 +503,8 @@ function trackList(box, list, o = {}) {
 
 function selBar(box, list) {
   let bar = $('#selbar')
-  const chosen = () => tracks.filter((t) => sel.ids.has(t.id))
+  const files = () => tracks.filter((t) => sel.ids.has(t.id))
+  const chosen = () => [...files(), ...[...sel.ids].filter((id) => !byId[id]).map(songOf).filter(Boolean)]
   if (!sel.ids.size) { bar?.remove(); return }
   if (!bar) { bar = document.createElement('div'); bar.id = 'selbar'; bar.className = 'selbar'; box.prepend(bar) }
   bar.innerHTML = `<span class="grow">${plural(sel.ids.size, 'song')} selected</span><button class="btn" data-a="play">${icon('play')}Play</button><button class="btn" data-a="queue">${icon('queue')}Add to queue</button><button class="btn" data-a="edit">${icon('edit')}Edit / move</button><button class="btn" data-a="del">Delete</button><button class="ic" data-a="x" style="color:#fff" title="Clear selection">${icon('x')}</button>`
@@ -453,8 +512,12 @@ function selBar(box, list) {
     const c = chosen()
     if (b.dataset.a === 'play') playList(c.map((t) => t.id), 0)
     if (b.dataset.a === 'queue') addList(c.map((t) => t.id))
-    if (b.dataset.a === 'edit') editSongs(c)
-    if (b.dataset.a === 'del') deleteTracks(c, plural(c.length, 'song'))
+    // streams are not files: nothing to edit or delete
+    if (b.dataset.a === 'edit' || b.dataset.a === 'del') {
+      const own = files()
+      if (!own.length) return toast('Only songs in your library can be edited or deleted')
+      if (b.dataset.a === 'edit') editSongs(own); else deleteTracks(own, plural(own.length, 'song'))
+    }
     if (b.dataset.a === 'x') sel.clear()
   })
 }
@@ -492,7 +555,7 @@ document.addEventListener('click', (e) => { if (!e.target.closest('.menu') && !e
 document.addEventListener('keydown', (e) => { if (e.key === 'Escape') { closeMenu(); sel.clear() } })
 $('#main').addEventListener('scroll', () => { $('#menu').hidden = true }, { passive: true })
 
-function dialog(title, body, onSave, { danger, saveLabel = 'Save' } = {}) {
+function dialog(title, body, onSave, { danger, saveLabel = 'Save', busy = 'Saving…' } = {}) {
   const d = $('#dlg'), f = $('#dlgForm')
   f.innerHTML = `<div class="dh"><h3>${esc(title)}</h3><button type="button" class="iconbtn" data-close aria-label="Close">${icon('x')}</button></div>${body}
     <div class="dfoot"><span class="grow err" id="dErr"></span><button type="button" class="btn" data-close>Cancel</button><button type="submit" class="btn ${danger ? 'danger' : 'white'}" id="dSave">${esc(saveLabel)}</button></div>`
@@ -500,7 +563,7 @@ function dialog(title, body, onSave, { danger, saveLabel = 'Save' } = {}) {
   wireCombos(f)
   f.onsubmit = async (e) => {
     e.preventDefault()
-    $('#dSave').disabled = true; $('#dSave').textContent = 'Saving…'
+    $('#dSave').disabled = true; $('#dErr').textContent = ''; $('#dSave').textContent = busy
     try { if (await onSave(f) !== false) d.close() } catch (err) { $('#dErr').textContent = err.message }
     $('#dSave').disabled = false; $('#dSave').textContent = saveLabel
   }
@@ -880,12 +943,12 @@ async function runUploads() {
 }
 
 // ---------- players ----------
-const curTrack = () => out === 'speaker' ? spk?.track : byId[dev.queue[dev.index]]
+const curTrack = () => out === 'speaker' ? spk?.track : songOf(dev.queue[dev.index])
 
 const speaker = {
-  async cmd(body) { try { spk = await post('speaker', body); spkAt = performance.now(); render() } catch (e) { toast(e.message); pollSpeaker() } },
-  play(ids, start) { return this.cmd({ action: 'play', ids, start }) },
-  add(ids) { return this.cmd({ action: 'add', ids }) },
+  async cmd(body) { try { spk = await post('speaker', body); spkAt = performance.now(); render(); return true } catch (e) { toast(e.message); pollSpeaker(); return false } },
+  play(ids, start, streams) { return this.cmd({ action: 'play', ids, start, streams }) },
+  add(ids, streams) { return this.cmd({ action: 'add', ids, streams }) },
   nextUp(ids) { return this.cmd({ action: 'next-up', ids }) },
   toggle() { return this.cmd({ action: 'toggle' }) },
   next() { return this.cmd({ action: 'next' }) },
@@ -902,6 +965,7 @@ const speaker = {
 }
 
 function canPlay(t) {
+  if (t.source) return false
   const ext = t.path.split('.').pop().toLowerCase()
   const mime = t.codec === 'flac' ? 'audio/flac' : t.codec === 'alac' ? 'audio/mp4; codecs="alac"' : t.codec === 'mp3' ? 'audio/mpeg'
     : t.codec === 'aac' ? 'audio/mp4; codecs="mp4a.40.2"' : t.codec === 'vorbis' ? 'audio/ogg; codecs="vorbis"' : t.codec === 'opus' ? 'audio/ogg; codecs="opus"'
@@ -911,18 +975,28 @@ function canPlay(t) {
 
 const device = {
   load(at = 0, autoplay = true) {
-    const t = byId[dev.queue[dev.index]]
+    const t = songOf(dev.queue[dev.index])
     if (!t) { audio.removeAttribute('src'); audio.load(); render(); return }
     dev.transcoded = !canPlay(t)
     dev.off = dev.transcoded ? at : 0
-    audio.src = `${API}stream/${t.id}${dev.transcoded ? '?flac=1' + (at > 0 ? '&t=' + at.toFixed(2) : '') : ''}`
+    audio.src = t.source ? `${API}youtube/${t.id.slice(3)}${at > 0 ? '?t=' + at.toFixed(2) : ''}` : `${API}stream/${t.id}${dev.transcoded ? '?flac=1' + (at > 0 ? '&t=' + at.toFixed(2) : '') : ''}`
     if (!dev.transcoded && at > 0) audio.addEventListener('loadedmetadata', () => { audio.currentTime = at }, { once: true })
-    if (autoplay) audio.play().catch((e) => toast(e.message))
-    localStorage.setItem('dev', JSON.stringify({ queue: dev.queue, index: dev.index, repeat: dev.repeat, shuffle: dev.shuffle }))
+    // a song that fails to load is reported by the 'error' event; AbortError = another song was picked meanwhile
+    if (autoplay) audio.play().catch((e) => { if (!['NotSupportedError', 'AbortError'].includes(e.name)) toast(e.message) })
+    this.save()
     mediaSession(t); render()
   },
+  save() {
+    dev.ext = Object.fromEntries(dev.queue.filter((id) => !byId[id] && songOf(id)).map((id) => [id, songOf(id)]))
+    try { localStorage.setItem('dev', JSON.stringify({ queue: dev.queue, index: dev.index, repeat: dev.repeat, shuffle: dev.shuffle, ext: dev.ext })) } catch {}
+  },
   play(ids, start) { dev.queue = ids.slice(); dev.index = start || 0; this.load() },
-  add(ids) { const empty = !dev.queue.length; dev.queue.push(...ids); if (empty) { dev.index = 0; this.load() } else render(true) },
+  add(ids, streams = []) {
+    for (const s of streams) dev.ext[s.id] = { ...s, codec: 'stream', rate: 48000 }
+    const empty = !dev.queue.length; dev.queue.push(...ids)
+    if (empty) { dev.index = 0; this.load() } else { this.save(); render(true) }
+    return true
+  },
   nextUp(ids) { if (!dev.queue.length) return this.play(ids, 0); dev.queue.splice(dev.index + 1, 0, ...ids); render(true) },
   toggle() { if (!audio.src && dev.queue.length) return this.load(); audio.paused ? audio.play().catch((e) => toast(e.message)) : audio.pause() },
   advance(user) {
@@ -948,7 +1022,16 @@ const device = {
 audio.addEventListener('ended', () => { if (device.advance(false)) device.load(); else render() })
 audio.addEventListener('play', () => render())
 audio.addEventListener('pause', () => render())
-audio.addEventListener('error', () => { if (audio.src) toast('This device cannot play that file') })
+// a blocked or removed video must not end a playlist: go on to the next song, but give up after three in a row
+let devSkipped = 0
+audio.addEventListener('playing', () => { devSkipped = 0 })
+audio.addEventListener('error', () => {
+  if (!audio.getAttribute('src')) return
+  const t = curTrack()
+  if (t?.source && devSkipped < 2 && dev.queue.length > 1 && device.advance(true)) { devSkipped++; toast(`Skipped “${t.title}”: YouTube did not play it`); return device.load() }
+  devSkipped = 0
+  toast(t?.source ? 'YouTube did not play that song' : 'This device cannot play that file')
+})
 
 const player = () => out === 'speaker' ? speaker : device
 function playList(ids, start) { player().play(ids, start) }
@@ -956,7 +1039,7 @@ function addList(ids) { player().add(ids); toast(`Added ${plural(ids.length, 'so
 
 function mediaSession(t) {
   if (!('mediaSession' in navigator) || !t) return
-  navigator.mediaSession.metadata = new MediaMetadata({ title: t.title, artist: t.artist, album: t.album, artwork: [{ src: new URL(cover(t.id), location.href).href, sizes: '640x640', type: 'image/jpeg' }] })
+  navigator.mediaSession.metadata = new MediaMetadata({ title: t.title, artist: t.artist, album: t.album, artwork: [t.source ? { src: t.art, type: 'image/jpeg' } : { src: new URL(cover(t.id), location.href).href, sizes: '640x640', type: 'image/jpeg' }].filter((x) => x.src) })
   const h = { play: () => device.toggle(), pause: () => device.toggle(), nexttrack: () => device.next(), previoustrack: () => device.prev(), seekto: (d) => device.seek(d.seekTime) }
   for (const [k, f] of Object.entries(h)) try { navigator.mediaSession.setActionHandler(k, f) } catch {}
 }
@@ -967,14 +1050,15 @@ async function setOut(o) {
   if (o === out) return
   const wasPlaying = player().playing(), pos = player().pos()
   if (o === 'device' && spk?.queue?.length) {
-    dev.queue = spk.queue.filter((id) => byId[id]); dev.index = Math.max(0, dev.queue.indexOf(spk.queue[spk.index])); dev.repeat = spk.repeat; dev.shuffle = spk.shuffle
+    dev.queue = spk.queue.filter((id) => byId[id] || id.startsWith('yt:')); for (const id of dev.queue) if (!byId[id] && spk.ext?.[id]) dev.ext[id] = spk.ext[id]
+    dev.index = Math.max(0, dev.queue.indexOf(spk.queue[spk.index])); dev.repeat = spk.repeat; dev.shuffle = spk.shuffle
     if (wasPlaying) await speaker.cmd({ action: 'pause' })
     out = o; localStorage.setItem('out', o)
     if (wasPlaying) device.load(pos, true); else render(true)
   } else if (o === 'speaker' && dev.queue.length && wasPlaying) {
     audio.pause()
     out = o; localStorage.setItem('out', o)
-    await speaker.play(dev.queue, dev.index)
+    await speaker.play(dev.queue, dev.index, dev.queue.filter((id) => !byId[id]).map(songOf).filter(Boolean))
     if (pos > 2) await speaker.seek(pos)
   } else {
     if (o === 'speaker') audio.pause()
@@ -1032,8 +1116,8 @@ function render(force) {
     const lib = t && byId[t.id]
     $('#nowTitle').textContent = t ? t.title : 'Nothing playing'
     $('#nowTitle').href = lib ? albumHref(t.albumId) : '#/queue'
-    $('#nowSub').innerHTML = t ? `<span>${lib ? artistLinks(t.artist) : esc(t.artist)}</span>${badge(t)}` : `<span>${out === 'speaker' ? 'Plays on the Stanmore (3.5 mm jack)' : 'Plays here'}</span>`
-    const c = $('#nowCover'); if (lib) c.src = cover(t.id); else c.removeAttribute('src')
+    $('#nowSub').innerHTML = t ? `<span>${lib ? artistLinks(t.artist) : esc(t.artist)}</span>${badge(t)}` : `<span>${out === 'speaker' ? 'Plays on the Marshall Stanmore IV' : 'Plays here'}</span>`
+    const c = $('#nowCover'); if (lib) c.src = cover(t.id); else if (t?.art) c.src = t.art; else c.removeAttribute('src')
     document.title = t ? `${t.title} • ${t.artist}` : 'Music'
   }
   if (out === 'speaker' && spk?.error) $('#nowSub').innerHTML = `<span class="warn">⚠ ${esc(spk.error)}</span>`
@@ -1064,10 +1148,10 @@ function renderNp(t) {
   const a = lib && albums.get(t.albumId)
   const ar = lib && findArtist(splitArtists(t.artist)[0] || artistOf(t))
   const q = out === 'speaker' ? spk?.queue || [] : dev.queue, idx = out === 'speaker' ? spk?.index ?? 0 : dev.index
-  const nextT = q[idx + 1] && (byId[q[idx + 1]] || spk?.ext?.[q[idx + 1]])
+  const nextT = q[idx + 1] && songOf(q[idx + 1])
   const khz = t.rate ? `${(t.rate / 1000).toFixed(t.rate % 1000 ? 1 : 0)} kHz` : ''
   $('#npBody').innerHTML = `<div class="nph">${a ? `<a href="${albumHref(a.id)}">${esc(a.title)}</a>` : '<span>Now playing</span>'}<button class="iconbtn" id="npX" aria-label="Hide Now playing view">${icon('x')}</button></div>
-    <div class="npcover">${lib ? coverImg(t.id) : ph()}</div>
+    <div class="npcover">${coverImg(t.id)}</div>
     <div class="npt">${lib ? `<a href="${albumHref(t.albumId)}">${esc(t.title)}</a>` : esc(t.title)}</div>
     <div class="npa">${lib ? artistLinks(t.artist) : esc(t.artist)}</div>
     ${ar ? `<div class="npcard"><div class="npart" id="npArt"><span>About the artist</span></div><div class="cb" style="padding-top:12px"><div style="font-weight:700;font-size:16px"><a href="${artistHref(ar.name)}">${esc(ar.name)}</a></div><div class="dim">${plural(ar.tracks.length, 'song')} · ${plural(ar.albums.length, 'release')} in your library</div>${ar.bio ? `<p class="npbio">${esc(ar.bio)}</p>` : ''}</div></div>` : ''}
@@ -1080,7 +1164,7 @@ function renderNp(t) {
       ${t.size ? `<div class="cred"><span>Size</span><span>${bytes(t.size)}</span></div>` : ''}
       ${t.path ? `<div class="cred"><span>File</span><span style="font-size:12px">${esc(t.path)}</span></div>` : ''}
     </div></div>
-    ${nextT ? `<div class="npcard"><div class="cardh">Next in queue<a href="#/queue">Open queue</a></div><div class="cb"><div class="nq" id="npNext"><div class="im">${byId[nextT.id] ? coverImg(nextT.id) : ph()}</div><div><div class="t1">${esc(nextT.title)}</div><div class="t2">${esc(nextT.artist)}</div></div></div></div></div>` : ''}`
+    ${nextT ? `<div class="npcard"><div class="cardh">Next in queue<a href="#/queue">Open queue</a></div><div class="cb"><div class="nq" id="npNext"><div class="im">${coverImg(nextT.id)}</div><div><div class="t1">${esc(nextT.title)}</div><div class="t2">${esc(nextT.artist)}</div></div></div></div></div>` : ''}`
   $('#npX').onclick = () => { npOpen = false; localStorage.setItem('np', '0'); render(true) }
   if ($('#npEdit')) $('#npEdit').onclick = (e) => { e.preventDefault(); editSongs([lib]) }
   if ($('#npNext')) $('#npNext').onclick = () => player().jump(idx + 1)
@@ -1094,7 +1178,11 @@ function renderNp(t) {
 
 async function pollSpeaker() {
   try {
-    const s = await api('speaker')
+    const s = await api('speaker' + (spk?.rev ? '?have=' + spk.rev : ''))
+    if (!s.queue) { // unchanged: the server left it out
+      if (s.rev !== spk?.rev) return pollSpeaker()
+      s.queue = spk.queue; s.ext = spk.ext
+    }
     spk = s; spkAt = performance.now()
     if (out === 'speaker') { if (document.activeElement !== $('#vol')) { $('#vol').value = s.volume; fill($('#vol')) } render() }
   } catch {}
@@ -1107,10 +1195,10 @@ async function start() {
   $('#login').hidden = true; $('#app').hidden = false; $('#bar').hidden = false; $('#tabs').hidden = false
   try { Object.assign(dev, JSON.parse(localStorage.getItem('dev') || '{}')) } catch {}
   await Promise.all([loadLibrary(), pollSpeaker()])
-  dev.queue = dev.queue.filter((id) => byId[id]); if (dev.index >= dev.queue.length) dev.index = 0
+  dev.queue = dev.queue.filter((id) => songOf(id)); if (dev.index >= dev.queue.length) dev.index = 0
   device.volume(+(localStorage.getItem('devVol') ?? 80))
   $('#vol').value = out === 'speaker' ? (spk?.volume ?? 60) : (localStorage.getItem('devVol') ?? 80); fill($('#vol'))
-  if (out === 'device' && dev.queue.length) mediaSession(byId[dev.queue[dev.index]])
+  if (out === 'device' && dev.queue.length) mediaSession(songOf(dev.queue[dev.index]))
   route(); render(true)
   if (scanning) setTimeout(async function again() { await loadLibrary(); route(); if (scanning) setTimeout(again, 3000) }, 3000)
 }

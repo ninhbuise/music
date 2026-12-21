@@ -48,8 +48,17 @@ journalctl --user -u music -f
 ## Streams, Spotify search, torrents
 
 - The speaker also plays songs that aren't files: `POST /api/speaker` with `streams: [{id, title, artist, album, duration, source, art}]`, where `source` is what yt-dlp fetches (a URL or `ytsearch1:…`). yt-dlp's output is piped into ffmpeg, because YouTube refuses direct fetches from ffmpeg.
+- YouTube playlists (`youtube.go`): Queue → **Add from YouTube** takes a playlist or video link. `GET /api/youtube?url=` lists its songs as streams (up to 500, or 50 of an endless Mix; private, deleted and live videos are left out). The speaker plays them through yt-dlp; "This device" gets them from `GET /api/youtube/{video id}[?t=sec]` as MP3. A video that won't play is skipped, and three in a row stop the queue. `GET /api/speaker?have=<rev>` leaves out the queue when it hasn't changed.
 - `GET /api/find?q=` returns library matches plus Spotify's (`SPOTIFY_CLIENT_ID/_SECRET`, from here or home-lofi's .env). home-lofi's Speaker tab uses it.
 - Torrents (`torrent.go`): `GET/POST /api/torrents`, `POST /api/torrents/remove`. They're added to the local qBittorrent (`QBIT_URL`, default :8081, localhost auth bypass) under category `music` in `MUSIC_TORRENT_DIR` (default /mnt/data/Downloads/music). When one completes, the torrent is removed (files kept), its audio is filed like uploads, and the rest is deleted. The results are kept in data/torrents.json.
+
+## Casting from YouTube, and your YouTube account
+
+`youtube-cast/` is a YouTube cast receiver ([yt-cast-receiver](https://github.com/patrickkfkan/yt-cast-receiver)) whose player is this server's speaker. On purpose it has no Wi-Fi discovery (DIAL): anyone at home could use that. A phone is linked once with a TV code, and only the music page (Devices → YouTube), behind its sign-in, shows one. "Unlink all phones" throws the receiver's ids away, so every phone needs a new code. Commands come through YouTube, so no port is open; its small API is on `127.0.0.1:8312` and wants `MUSIC_TOKEN`. Computers can't use TV codes: there, paste links into the queue. A cast replaces the speaker's queue.
+
+- `screen-id-secret.patch`: YouTube refuses receivers without a screen id secret since December 2026. It is upstream's [PR #12](https://github.com/patrickkfkan/yt-cast-receiver/pull/12); drop the patch once a release has it.
+- Install: `cd youtube-cast && npm run setup && cp youtube-cast.service ~/.config/systemd/user/ && systemctl --user daemon-reload && systemctl --user enable --now youtube-cast`. Tests: `npm test`.
+- Account (optional): the same dialog takes a cookies.txt from a browser signed in to YouTube. Only youtube.com's lines are kept, in `data/youtube-cookies.txt` (mode 600), after a check that YouTube accepts them. yt-dlp then opens private playlists (Liked, Watch later) and gets Premium sound where offered. YouTube may limit or ban accounts used with yt-dlp.
 
 ## Spotify Connect ("Marshall Stanmore IV")
 

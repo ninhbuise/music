@@ -1,0 +1,15 @@
+{
+  "name": "music-youtube-cast",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "YouTube's Cast button plays on the music server's speaker",
+  "scripts": {
+    "setup": "npm ci --ignore-scripts --no-fund --no-audit && patch -d node_modules/yt-cast-receiver -p1 < screen-id-secret.patch",
+    "start": "node server.js",
+    "test": "node --test"
+  },
+  "dependencies": {
+    "yt-cast-receiver": "2.1.0"
+  }
+}

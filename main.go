@@ -46,6 +46,7 @@ type App struct {
 	web      fs.FS
 	access   *Access
 	artists  *Artists
+	castURL  string // the YouTube cast receiver (youtube-cast/)
 
 	editMu sync.Mutex
 	failMu sync.Mutex
@@ -79,6 +80,8 @@ func main() {
 	app.artists = NewArtists(data)
 	app.tor = NewTorrents(app.up, env("QBIT_URL", "http://127.0.0.1:8081"), env("MUSIC_TORRENT_DIR", "/mnt/data/Downloads/music"), data)
 	app.key = sessionKey(data)
+	app.castURL = env("MUSIC_CAST_URL", "http://127.0.0.1:8312")
+	ytCookies = filepath.Join(data, "youtube-cookies.txt")
 	if dev := os.Getenv("MUSIC_WEB"); dev != "" {
 		app.web = os.DirFS(dev)
 	} else if app.web, err = fs.Sub(webFS, "web"); err != nil {
@@ -169,6 +172,17 @@ func (a *App) routes() http.Handler {
 		writeJSON(w, map[string]any{"track": t, "file": a.lib.Abs(t)})
 	})
 	priv("GET "+Base+"/api/stream/{id}", a.stream)
+	// a YouTube playlist (or video) as songs for the queue, and their sound for "This device": youtube.go
+	priv("GET "+Base+"/api/youtube", func(w http.ResponseWriter, r *http.Request) {
+		l, err := youTubeList(r.Context(), r.URL.Query().Get("url"))
+		if err != nil {
+			http.Error(w, err.Error(), 400)
+			return
+		}
+		writeJSON(w, l)
+	})
+	priv("GET "+Base+"/api/youtube/{id}", a.YouTubeStream)
+	a.accountRoutes(priv)
 	priv("GET "+Base+"/api/cover/{id}", func(w http.ResponseWriter, r *http.Request) {
 		t := a.lib.Get(r.PathValue("id"))
 		if t == nil {
@@ -285,7 +299,11 @@ func (a *App) routes() http.Handler {
 		w.WriteHeader(http.StatusNoContent)
 	})
 	priv("GET "+Base+"/api/speaker", func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, a.spk.State())
+		st := a.spk.State()
+		if st.Rev == r.URL.Query().Get("have") { // the page has this queue already: a long one is not sent every 1.5 s
+			st.Queue, st.Ext = nil, nil
+		}
+		writeJSON(w, st)
 	})
 	priv("POST "+Base+"/api/speaker", func(w http.ResponseWriter, r *http.Request) {
 		var c Command
@@ -313,7 +331,7 @@ func (a *App) routes() http.Handler {
 	m.HandleFunc("GET "+Base+"/", func(w http.ResponseWriter, r *http.Request) {
 		// no-cache on every page file, not only the page: otherwise Cloudflare keeps an old style.css/app.js for hours
 		w.Header().Set("Cache-Control", "no-cache")
-		w.Header().Set("Content-Security-Policy", "default-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com")
+		w.Header().Set("Content-Security-Policy", "default-src 'self'; img-src 'self' data: blob: https://i.ytimg.com https://i.scdn.co; media-src 'self' blob:; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com")
 		static.ServeHTTP(w, r)
 	})
 	// home-lofi (Next.js) drops the trailing slash, so the page lives at /music itself (its links are absolute)

@@ -1,0 +1,19 @@
+# YouTube's Cast button on the owner's linked phones -> the music server's speaker (~/projects/music/youtube-cast).
+[Unit]
+Description=YouTube cast receiver "Marshall Stanmore IV" (linked phones only, no Wi-Fi discovery)
+After=music.service network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+WorkingDirectory=%h/projects/music/youtube-cast
+ExecStart=%h/.local/bin/node server.js
+Restart=always
+RestartSec=5
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=%h/projects/music/data
+PrivateTmp=yes
+
+[Install]
+WantedBy=default.target
