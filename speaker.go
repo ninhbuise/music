@@ -39,8 +39,12 @@ type Speaker struct {
 	repeat  string // "off", "all", "one"
 	shuffle bool
 	errMsg  string
-	ended   bool // the queue played to its end (or was skipped past it), not stopped by someone
-	skipped int  // streams in a row that would not play
+	ended   bool            // the queue played to its end (or was skipped past it), not stopped by someone
+	skipped int             // streams in a row that would not play
+	once    bool            // stop at the end of the queue: a cast from a phone brings its own next song
+	played  map[string]bool // since the queue was set: shuffle plays each song once
+	similar *similarJob     // what follows the queue: similar.go
+	find    func(context.Context, []Seed, []string) ([]Found, error)
 
 	gen     int           // bumped to stop the running playback
 	done    chan struct{} // closed when the running playback goroutine ends
@@ -60,7 +64,9 @@ type SpeakerState struct {
 	Repeat  string   `json:"repeat"`
 	Shuffle bool     `json:"shuffle"`
 	Error   string   `json:"error,omitempty"`
-	Ended   bool     `json:"ended,omitempty"` // stopped because the queue ran out
+	Ended   bool     `json:"ended,omitempty"`   // stopped because the queue ran out
+	Once    bool     `json:"once,omitempty"`    // no similar songs after this queue
+	Finding bool     `json:"finding,omitempty"` // the queue ran out, similar songs are on their way
 	Track   *Track   `json:"track,omitempty"`
 	// Ext describes the queued ids that are streams, not library files.
 	Ext map[string]*Track `json:"ext,omitempty"`
@@ -75,15 +81,20 @@ type Stream struct {
 	Duration float64 `json:"duration"`
 	Source   string  `json:"source"` // what yt-dlp gets: a URL or "ytsearch1:…"
 	Art      string  `json:"art"`    // cover picture URL, if any
+	Auto     bool    `json:"auto"`   // a suggestion, not picked by anyone
+}
+
+func streamTrack(x Stream) *Track {
+	return &Track{ID: x.ID, Title: x.Title, Artist: x.Artist, Album: x.Album, Duration: x.Duration, Codec: "stream", Rate: 48000, Channels: 2, Source: x.Source, Art: x.Art, Auto: x.Auto}
 }
 
 func NewSpeaker(lib *Library, device, dataDir string) *Speaker {
-	s := &Speaker{lib: lib, device: device, file: filepath.Join(dataDir, "speaker.json"), state: "stopped", volume: 60, repeat: "off"}
+	s := &Speaker{lib: lib, device: device, file: filepath.Join(dataDir, "speaker.json"), state: "stopped", volume: 60, repeat: "off", played: map[string]bool{}, find: findSimilar}
 	if b, err := os.ReadFile(s.file); err == nil {
 		var st SpeakerState
 		if json.Unmarshal(b, &st) == nil {
 			s.queue, s.index, s.pos, s.volume, s.repeat, s.shuffle = st.Queue, st.Index, st.Pos, st.Volume, st.Repeat, st.Shuffle
-			s.ext = st.Ext
+			s.ext, s.once = st.Ext, st.Once
 			if s.repeat == "" {
 				s.repeat = "off"
 			}
@@ -113,7 +124,7 @@ func (s *Speaker) State() SpeakerState {
 }
 
 func (s *Speaker) stateLocked() SpeakerState {
-	st := SpeakerState{State: s.state, Queue: append([]string{}, s.queue...), Index: s.index, Pos: s.curPos(), Volume: s.volume, Repeat: s.repeat, Shuffle: s.shuffle, Error: s.errMsg, Ended: s.ended}
+	st := SpeakerState{State: s.state, Queue: append([]string{}, s.queue...), Index: s.index, Pos: s.curPos(), Volume: s.volume, Repeat: s.repeat, Shuffle: s.shuffle, Error: s.errMsg, Ended: s.ended, Once: s.once, Finding: s.similar != nil && s.similar.wait}
 	if s.index >= 0 && s.index < len(s.queue) {
 		st.Track = s.get(s.queue[s.index])
 	}
@@ -192,6 +203,7 @@ func (s *Speaker) startLocked() {
 	}
 	s.errMsg, s.ended = "", false
 	s.state = "playing"
+	s.played[t.ID] = true
 	s.gen++
 	gen := s.gen
 	done := make(chan struct{})
@@ -217,12 +229,21 @@ func (s *Speaker) run(gen int, t *Track, from float64, done chan struct{}) {
 	if err != nil {
 		log.Printf("speaker: %s%s: %v", t.Path, t.Source, err)
 		// a video that is blocked or gone must not end a whole playlist; three in a row means YouTube itself fails
-		if errors.Is(err, errStream) && s.skipped < 2 && len(s.queue) > 1 && s.advanceLocked(true) {
-			s.skipped++
-			s.pos = 0
-			s.startLocked()
-			s.persist()
-			return
+		if errors.Is(err, errStream) && s.skipped < 2 {
+			if len(s.queue) > 1 && s.advanceLocked(true) {
+				s.skipped++
+				s.pos = 0
+				s.startLocked()
+				s.prepareLocked()
+				s.persist()
+				return
+			}
+			if s.lastLocked() {
+				s.skipped++
+				s.endLocked()
+				s.persist()
+				return
+			}
 		}
 		s.skipped = 0
 		s.errMsg = err.Error()
@@ -232,11 +253,12 @@ func (s *Speaker) run(gen int, t *Track, from float64, done chan struct{}) {
 	}
 	s.pos, s.skipped = 0, 0
 	if !s.advanceLocked(false) {
-		s.state, s.ended = "stopped", true
+		s.endLocked()
 		s.persist()
 		return
 	}
 	s.startLocked()
+	s.prepareLocked()
 	s.persist()
 }
 
@@ -249,11 +271,15 @@ func (s *Speaker) advanceLocked(user bool) bool {
 		return true
 	}
 	if s.shuffle && len(s.queue) > 1 {
-		n := rand.IntN(len(s.queue) - 1)
-		if n >= s.index {
-			n++
+		next := s.unplayedLocked()
+		if len(next) == 0 && s.repeat != "off" { // another round
+			clear(s.played)
+			next = s.unplayedLocked()
 		}
-		s.index = n
+		if len(next) == 0 {
+			return false
+		}
+		s.index = next[rand.IntN(len(next))]
 		return true
 	}
 	if s.index+1 < len(s.queue) {
@@ -462,11 +488,12 @@ type Command struct {
 	Index   int      `json:"index"`   // jump / remove
 	Mode    string   `json:"mode"`    // repeat
 	On      *bool    `json:"on"`      // shuffle
+	Once    bool     `json:"once"`    // play: nothing follows when the queue ends
 }
 
 func (s *Speaker) Do(c Command) (SpeakerState, error) {
 	s.mu.Lock()
-	defer func() { s.persist(); s.mu.Unlock() }()
+	defer func() { s.prepareLocked(); s.persist(); s.mu.Unlock() }()
 	if c.Action == "describe" { // a playing stream's title or length, known only after it started
 		for _, x := range c.Streams {
 			if t := s.ext[x.ID]; t != nil {
@@ -482,7 +509,7 @@ func (s *Speaker) Do(c Command) (SpeakerState, error) {
 		if x.ID == "" || x.Source == "" || s.lib.Get(x.ID) != nil {
 			continue
 		}
-		s.ext[x.ID] = &Track{ID: x.ID, Title: x.Title, Artist: x.Artist, Album: x.Album, Duration: x.Duration, Codec: "stream", Rate: 48000, Channels: 2, Source: x.Source, Art: x.Art}
+		s.ext[x.ID] = streamTrack(x)
 		if !slices.Contains(named, x.ID) {
 			c.IDs = append(c.IDs, x.ID)
 		}
@@ -497,12 +524,22 @@ func (s *Speaker) Do(c Command) (SpeakerState, error) {
 		return out
 	}
 	switch c.Action {
+	case "volume", "repeat", "shuffle", "remove", "next":
+	default: // someone does something else than wait for similar songs
+		if s.similar != nil {
+			s.similar.wait = false
+		}
+	}
+	switch c.Action {
 	case "play": // replace the queue and start
 		ids := valid(c.IDs)
 		if len(ids) == 0 {
 			return s.stateLocked(), fmt.Errorf("nothing to play")
 		}
 		s.stopLocked()
+		s.dropSimilarLocked()
+		clear(s.played)
+		s.once = c.Once
 		s.queue, s.index, s.pos = ids, 0, math.Max(0, c.Pos)
 		if c.Start > 0 && c.Start < len(ids) {
 			s.index = c.Start
@@ -514,6 +551,9 @@ func (s *Speaker) Do(c Command) (SpeakerState, error) {
 			return s.stateLocked(), fmt.Errorf("nothing to add")
 		}
 		at := len(s.queue)
+		for at > s.index+1 && s.autoLocked(s.queue[at-1]) { // before the suggestions that are still to come
+			at--
+		}
 		if c.Action == "next-up" && s.index < len(s.queue) {
 			at = s.index + 1
 		}
@@ -547,7 +587,7 @@ func (s *Speaker) Do(c Command) (SpeakerState, error) {
 		if s.advanceLocked(true) {
 			s.startLocked()
 		} else {
-			s.state, s.ended = "stopped", true
+			s.endLocked()
 		}
 	case "prev":
 		p := s.curPos()
@@ -571,6 +611,9 @@ func (s *Speaker) Do(c Command) (SpeakerState, error) {
 			return s.stateLocked(), fmt.Errorf("no such position")
 		}
 		s.stopLocked()
+		if len(s.unplayedLocked()) == 0 { // back into a queue that was played to its end
+			clear(s.played)
+		}
 		s.index, s.pos = c.Index, 0
 		s.startLocked()
 	case "remove":
@@ -596,6 +639,8 @@ func (s *Speaker) Do(c Command) (SpeakerState, error) {
 		}
 	case "clear":
 		s.stopLocked()
+		s.dropSimilarLocked()
+		clear(s.played)
 		s.queue, s.index, s.pos, s.state, s.ended = nil, 0, 0, "stopped", false
 	case "volume":
 		v := s.volume + c.Delta

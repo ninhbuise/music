@@ -44,7 +44,8 @@ type Track struct {
 	Added       int64   `json:"added"`
 	Embedded    bool    `json:"embedded,omitempty"` // has an embedded picture
 	Source      string  `json:"source,omitempty"`
-	Art         string  `json:"art,omitempty"` // a stream's cover picture URL   // not a file: a yt-dlp URL or "ytsearch1:…" (Spotify / YouTube songs on the speaker)
+	Auto        bool    `json:"auto,omitempty"` // a stream the server suggested (similar.go)
+	Art         string  `json:"art,omitempty"`  // a stream's cover picture URL   // not a file: a yt-dlp URL or "ytsearch1:…" (Spotify / YouTube songs on the speaker)
 }
 
 var audioExt = map[string]bool{

@@ -36,7 +36,8 @@ export class SpeakerPlayer extends Player {
       const { title, artist } = await this.info(video.id)
       if (this.cur !== cur) return true // another video was picked meanwhile
       const song = { id: cur.id, title, artist, album: 'YouTube', duration: 0, source: 'https://www.youtube.com/watch?v=' + video.id, art: `https://i.ytimg.com/vi/${video.id}/mqdefault.jpg` }
-      const st = await this.#send({ action: 'play', ids: [cur.id], streams: [song], pos: position })
+      // once: the phone has the next song, not the server
+      const st = await this.#send({ action: 'play', ids: [cur.id], streams: [song], pos: position, once: true })
       if (st.repeat !== 'off') await this.#send({ action: 'repeat', mode: 'off' }) // else the song never ends and the next one never comes
       this.length(video.id).then(async (dur) => {
         if (!dur || this.cur !== cur) return

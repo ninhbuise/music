@@ -181,6 +181,8 @@ func (a *App) routes() http.Handler {
 		}
 		writeJSON(w, l)
 	})
+	priv("GET "+Base+"/api/youtube/search", a.YouTubeSearch)
+	priv("GET "+Base+"/api/youtube/suggest", a.YouTubeSuggest)
 	priv("GET "+Base+"/api/youtube/{id}", a.YouTubeStream)
 	a.accountRoutes(priv)
 	priv("GET "+Base+"/api/cover/{id}", func(w http.ResponseWriter, r *http.Request) {
@@ -297,6 +299,22 @@ func (a *App) routes() http.Handler {
 			return
 		}
 		w.WriteHeader(http.StatusNoContent)
+	})
+	priv("POST "+Base+"/api/similar", func(w http.ResponseWriter, r *http.Request) { // what "This device" plays after its queue
+		var b struct {
+			Seeds []Seed
+			Have  []string
+		}
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&b); err != nil || len(b.Seeds) == 0 {
+			http.Error(w, "bad request", 400)
+			return
+		}
+		songs, err := findSimilar(r.Context(), b.Seeds, b.Have)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadGateway)
+			return
+		}
+		writeJSON(w, map[string]any{"songs": songs})
 	})
 	priv("GET "+Base+"/api/speaker", func(w http.ResponseWriter, r *http.Request) {
 		st := a.spk.State()

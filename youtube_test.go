@@ -70,7 +70,7 @@ func TestYouTubeOnly(t *testing.T) {
 
 func TestDescribeAndEnded(t *testing.T) {
 	s := NewSpeaker(&Library{tracks: map[string]*Track{}}, "null", t.TempDir())
-	s.queue, s.state = []string{"yt:a"}, "paused"
+	s.queue, s.state, s.once = []string{"yt:a"}, "paused", true // like a cast
 	s.ext["yt:a"] = &Track{ID: "yt:a", Title: "?", Source: "x"}
 	was := s.State().Rev
 	st, err := s.Do(Command{Action: "describe", Streams: []Stream{{ID: "yt:a", Title: "Song", Duration: 9}, {ID: "yt:nope", Title: "No"}}})

@@ -11,7 +11,7 @@ function setup() {
   const p = new SpeakerPlayer({
     speaker: async (b) => {
       if (b) sent.push(b.action)
-      if (b?.action === 'play') Object.assign(spk, { state: 'playing', pos: b.pos, track: { id: b.ids[0] }, ended: false, error: '' })
+      if (b?.action === 'play') Object.assign(spk, { state: 'playing', pos: b.pos, track: { id: b.ids[0] }, once: b.once, ended: false, error: '' })
       if (b?.action === 'pause') spk.state = 'paused'
       if (b?.action === 'resume') spk.state = 'playing'
       if (b?.action === 'stop') spk.state = 'stopped'
@@ -34,6 +34,7 @@ test('plays from the asked position, turns repeat off, learns the length', async
   await new Promise((r) => setTimeout(r, 10))
   assert.deepEqual(sent, ['play', 'repeat', 'describe'])
   assert.equal(spk.pos, 30)
+  assert.equal(spk.once, true) // no suggestions from the server between the phone's songs
   assert.equal(await p.getDuration(), 100)
   assert.equal(await p.getPosition(), 30) // the clock waits for the sound
   spk.pos = 31; await p.poll()

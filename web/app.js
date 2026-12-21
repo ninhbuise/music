@@ -19,7 +19,7 @@ const TOR_STATE = { downloading: 'Downloading', forcedDL: 'Downloading', metaDL:
 let tracks = [], byId = {}, albums = new Map(), artists = new Map(), scanning = false
 let out = localStorage.getItem('out') || 'speaker'
 let spk = null, spkAt = 0
-const dev = { queue: [], index: 0, repeat: 'off', shuffle: false, off: 0, transcoded: false, ext: {}, resume: 0 } // resume = where to go on after a reload
+const dev = { queue: [], index: 0, repeat: 'off', shuffle: false, off: 0, transcoded: false, ext: {}, resume: 0, played: [] } // resume = where to go on after a reload; played: shuffle plays each song once
 // a queued song: a library file, or a stream (YouTube / Spotify) that only the queue knows
 const songOf = (id) => byId[id] || dev.ext[id] || spk?.ext?.[id]
 const audio = $('#audio')
@@ -404,24 +404,71 @@ function viewQueue(v) {
   v.innerHTML = `<div class="pad"><div class="sech" style="margin-top:8px"><h2 style="font-size:32px">Queue</h2><div class="qbtns"><button class="btn" id="qYt">${icon('plus')}Add from YouTube</button>${q.length ? '<button class="btn" id="qClear">Clear queue</button>' : ''}</div></div>
     <p class="dim" style="margin-top:-4px">Playing on ${out === 'speaker' ? 'the Speaker (Stanmore)' : 'this device'}</p>
     ${cur ? `<h3 class="dim" style="margin:22px 0 8px">Now playing</h3><div id="qNow"></div>` : '<div class="empty"><h2>The queue is empty</h2><p>Pick an album or a song, or add a YouTube playlist.</p></div>'}
-    ${next.length ? `<h3 class="dim" style="margin:26px 0 8px">Next up</h3><div id="qNext"></div>` : ''}</div>`
+    ${next.length ? `<h3 class="dim" style="margin:26px 0 8px">Next up</h3><div id="qNext"></div>` : ''}
+    ${cur && (out === 'speaker' ? spk?.repeat === 'off' && !spk.once : dev.repeat === 'off') ? '<p class="hint" style="margin-top:22px">When the queue ends, similar songs from YouTube play. Turn on repeat to hear the queue again instead.</p>' : ''}</div>`
   $('#qYt').onclick = addYouTube
   if (q.length) $('#qClear').onclick = () => player().clear()
   if (cur) trackList($('#qNow'), [cur], { cover: true, head: false, queue: [idx] })
   if (next.length) trackList($('#qNext'), next.map((x) => x.t), { cover: true, head: false, queue: next.map((x) => x.i) })
 }
 
-// a YouTube playlist (or one video) goes to the end of the queue; it starts playing when nothing else is
+// songs from YouTube go to the end of the queue; they start playing when nothing else is. Type to search, with
+// YouTube's suggestions on the way, or paste a link: a whole playlist or one video.
 function addYouTube() {
-  dialog('Add from YouTube', `${field('yt', 'Playlist or video link', '', { ph: 'https://www.youtube.com/playlist?list=…' })}
-    <p class="hint">Works with public and unlisted YouTube and YouTube Music playlists. For private ones, connect your account under Devices → YouTube.</p>`, async (f) => {
-    const link = f.elements.yt.value.trim()
-    if (!link) throw new Error('Paste a link first')
-    const r = await api('youtube?url=' + encodeURIComponent(link))
+  const isLink = (s) => /^(https?:\/\/|((www|m|music)\.)?youtube\.com\/|youtu\.be\/)/i.test(s)
+  const typed = () => $('#f_yt')?.value.trim() || ''
+  let rows = [], act = -1, seq = 0, wait
+  // the list under the box: suggestions while typing, then the songs that were found
+  const show = (items) => {
+    const box = $('#ytList')
+    if (!box) return
+    rows = items; act = -1; box.hidden = !items.length; box.scrollTop = 0
+    box.innerHTML = items.map((x, i) => `<div class="opt" data-i="${i}">${x.words ? `<span class="im plus">${icon('search')}</span><span><b>${esc(x.words)}</b></span>`
+      : `<span class="im wide"><img src="${esc(x.song.art)}" alt="" loading="lazy"></span><span class="grow"><b>${esc(x.song.title)}</b><small>${esc(x.song.artist)}${x.song.duration ? ' · ' + fmt(x.song.duration) : ''}</small></span><span class="add">${x.added ? 'Added' : icon('plus')}</span>`}</div>`).join('')
+  }
+  const suggest = async () => {
+    const q = typed(), n = ++seq
+    if (!q || isLink(q)) return show([])
+    try { const { words } = await api('youtube/suggest?q=' + encodeURIComponent(q)); if (n === seq) show(words.map((w) => ({ words: w }))) } catch {} // Search still works without them
+  }
+  const search = async () => {
+    clearTimeout(wait)
+    const n = ++seq, r = await api('youtube/search?q=' + encodeURIComponent(typed()))
+    if (n === seq) show(r.songs.map((song) => ({ song })))
+  }
+  const pick = async (x) => {
+    if (!x) return
+    if (x.words) { $('#f_yt').value = x.words; return $('#dlgForm').requestSubmit() }
+    if (x.added) return
+    x.added = true
+    const el = $('#ytList').children[rows.indexOf(x)].querySelector('.add')
+    el.textContent = 'Added'
+    if (!await player().add([x.song.id], [x.song])) { x.added = false; el.innerHTML = icon('plus') } // the player said why
+  }
+  dialog('Add from YouTube', `${field('yt', 'Search, or paste a playlist or video link', '', { ph: 'Song, artist, or https://www.youtube.com/playlist?list=…' })}
+    <div class="combo inline" id="ytList" hidden></div>
+    <p class="hint">Links work for public and unlisted YouTube and YouTube Music playlists. For private ones, connect your account under Devices → YouTube.</p>`, async () => {
+    const q = typed()
+    if (!q) throw new Error('Type a song or paste a link first')
+    if (!isLink(q)) { await search(); return false }
+    const r = await api('youtube?url=' + encodeURIComponent(q))
     $('#dlg').close() // first: an open dialog keeps the page from redrawing
     if (!await player().add(r.songs.map((s) => s.id), r.songs)) return // the player said why
     toast(r.more ? `Added the first ${r.songs.length}${r.total > r.songs.length ? ` of ${r.total}` : ''} songs of “${r.title}”` : r.songs.length > 1 ? `Added ${plural(r.songs.length, 'song')} from “${r.title}”` : `Added “${r.songs[0].title}”`)
-  }, { saveLabel: 'Add to queue', busy: 'Getting the songs…' })
+  }, { saveLabel: () => isLink(typed()) ? 'Add to queue' : 'Search', busy: () => isLink(typed()) ? 'Getting the songs…' : 'Searching…' })
+  $('#dlgForm .dfoot [data-close]').textContent = 'Close'
+  $('#dlg').addEventListener('close', () => { clearTimeout(wait); seq++; render(true) }, { once: true }) // the songs added meanwhile
+  const input = $('#f_yt')
+  input.enterKeyHint = 'search'
+  input.addEventListener('input', () => { if (!$('#dSave').disabled) $('#dSave').textContent = isLink(typed()) ? 'Add to queue' : 'Search'; $('#dErr').textContent = ''; clearTimeout(wait); seq++; wait = setTimeout(suggest, 180) })
+  input.addEventListener('keydown', (e) => {
+    if ((e.key === 'ArrowDown' || e.key === 'ArrowUp') && rows.length) {
+      e.preventDefault()
+      act = act < 0 && e.key === 'ArrowUp' ? rows.length - 1 : (act + (e.key === 'ArrowDown' ? 1 : -1) + rows.length) % rows.length
+      ;[...$('#ytList').children].forEach((o, i) => { o.classList.toggle('on', i === act); if (i === act) o.scrollIntoView({ block: 'nearest' }) })
+    } else if (e.key === 'Enter' && act >= 0) { e.preventDefault(); pick(rows[act]) }
+  })
+  $('#ytList').onclick = (e) => { const o = e.target.closest('.opt'); if (o) pick(rows[+o.dataset.i]) }
 }
 
 // the owner's YouTube: a phone linked by code casts to the speaker (youtube-cast/), and an account (cookies.txt)
@@ -556,16 +603,17 @@ document.addEventListener('keydown', (e) => { if (e.key === 'Escape') { closeMen
 $('#main').addEventListener('scroll', () => { $('#menu').hidden = true }, { passive: true })
 
 function dialog(title, body, onSave, { danger, saveLabel = 'Save', busy = 'Saving…' } = {}) {
-  const d = $('#dlg'), f = $('#dlgForm')
+  const d = $('#dlg'), f = $('#dlgForm'), say = (x) => typeof x === 'function' ? x() : x // a label may follow what is typed
   f.innerHTML = `<div class="dh"><h3>${esc(title)}</h3><button type="button" class="iconbtn" data-close aria-label="Close">${icon('x')}</button></div>${body}
-    <div class="dfoot"><span class="grow err" id="dErr"></span><button type="button" class="btn" data-close>Cancel</button><button type="submit" class="btn ${danger ? 'danger' : 'white'}" id="dSave">${esc(saveLabel)}</button></div>`
+    <div class="dfoot"><span class="grow err" id="dErr"></span><button type="button" class="btn" data-close>Cancel</button><button type="submit" class="btn ${danger ? 'danger' : 'white'}" id="dSave"></button></div>`
+  $('#dSave').textContent = say(saveLabel)
   f.querySelectorAll('[data-close]').forEach((b) => b.onclick = () => d.close())
   wireCombos(f)
   f.onsubmit = async (e) => {
     e.preventDefault()
-    $('#dSave').disabled = true; $('#dErr').textContent = ''; $('#dSave').textContent = busy
+    $('#dSave').disabled = true; $('#dErr').textContent = ''; $('#dSave').textContent = say(busy)
     try { if (await onSave(f) !== false) d.close() } catch (err) { $('#dErr').textContent = err.message }
-    $('#dSave').disabled = false; $('#dSave').textContent = saveLabel
+    $('#dSave').disabled = false; $('#dSave').textContent = say(saveLabel)
   }
   d.showModal()
   f.querySelector('input')?.focus()
@@ -657,7 +705,7 @@ async function saveEdits(edits) {
   const r = await post('edit', edits)
   const moved = r.moved || {}
   dev.queue = dev.queue.map((id) => moved[id] || id)
-  localStorage.setItem('dev', JSON.stringify({ queue: dev.queue, index: dev.index, repeat: dev.repeat, shuffle: dev.shuffle }))
+  device.save()
   coverV++
   await loadLibrary()
   await pollSpeaker()
@@ -977,7 +1025,8 @@ const device = {
   load(at = 0, autoplay = true) {
     const t = songOf(dev.queue[dev.index])
     if (!t) { audio.removeAttribute('src'); audio.load(); render(); return }
-    dev.resume = 0
+    dev.resume = 0; this.wait = null
+    if (!dev.played.includes(t.id)) dev.played.push(t.id)
     dev.transcoded = !canPlay(t)
     dev.off = dev.transcoded ? at : 0
     audio.src = t.source ? `${API}youtube/${t.id.slice(3)}${at > 0 ? '?t=' + at.toFixed(2) : ''}` : `${API}stream/${t.id}${dev.transcoded ? '?flac=1' + (at > 0 ? '&t=' + at.toFixed(2) : '') : ''}`
@@ -989,31 +1038,65 @@ const device = {
   },
   save() {
     dev.ext = Object.fromEntries(dev.queue.filter((id) => !byId[id] && songOf(id)).map((id) => [id, songOf(id)]))
-    try { localStorage.setItem('dev', JSON.stringify({ queue: dev.queue, index: dev.index, repeat: dev.repeat, shuffle: dev.shuffle, ext: dev.ext })) } catch {}
+    try { localStorage.setItem('dev', JSON.stringify({ queue: dev.queue, index: dev.index, repeat: dev.repeat, shuffle: dev.shuffle, ext: dev.ext, played: dev.played })) } catch {}
   },
-  play(ids, start) { dev.queue = ids.slice(); dev.index = start || 0; this.load() },
+  play(ids, start) { dev.queue = ids.slice(); dev.index = start || 0; dev.played = []; this.sim = null; this.load() },
   add(ids, streams = []) {
     for (const s of streams) dev.ext[s.id] = { ...s, codec: 'stream', rate: 48000 }
-    const empty = !dev.queue.length; dev.queue.push(...ids)
+    const empty = !dev.queue.length
+    let at = dev.queue.length
+    while (at > dev.index + 1 && dev.ext[dev.queue[at - 1]]?.auto) at-- // before the suggestions that are still to come
+    dev.queue.splice(at, 0, ...ids)
     if (empty) { dev.index = 0; this.load() } else { this.save(); render(true) }
     return true
   },
   nextUp(ids) { if (!dev.queue.length) return this.play(ids, 0); dev.queue.splice(dev.index + 1, 0, ...ids); render(true) },
-  toggle() { if (!audio.src && dev.queue.length) return this.load(dev.resume); audio.paused ? audio.play().catch((e) => toast(e.message)) : audio.pause() },
+  toggle() { this.wait = null; if (!audio.src && dev.queue.length) return this.load(dev.resume); audio.paused ? audio.play().catch((e) => toast(e.message)) : audio.pause() },
   advance(user) {
     if (!dev.queue.length) return false
     if (dev.repeat === 'one' && !user) return true
-    if (dev.shuffle && dev.queue.length > 1) { let n; do n = Math.floor(Math.random() * dev.queue.length); while (n === dev.index); dev.index = n; return true }
+    if (dev.shuffle && dev.queue.length > 1) {
+      let next = this.unplayed()
+      if (!next.length && dev.repeat !== 'off') { dev.played = []; next = this.unplayed() } // another round
+      if (!next.length) return false
+      dev.index = next[Math.floor(Math.random() * next.length)]; return true
+    }
     if (dev.index + 1 < dev.queue.length) { dev.index++; return true }
     if (dev.repeat === 'all') { dev.index = 0; return true }
     return false
   },
-  next() { if (this.advance(true)) this.load() },
+  next() { if (this.advance(true)) this.load(); else this.more() },
+  unplayed() { return dev.queue.map((id, i) => i).filter((i) => i !== dev.index && !dev.played.includes(dev.queue[i])) },
+  // nothing follows this song, so similar songs do (the speaker does the same on the server: similar.go)
+  last() { return dev.repeat === 'off' && !!dev.queue.length && (dev.shuffle && dev.queue.length > 1 ? !this.unplayed().length : dev.index + 1 >= dev.queue.length) },
+  find() {
+    const mix = (l) => l.map((x) => [Math.random(), x]).sort((a, b) => a[0] - b[0]).map((x) => x[1])
+    const songs = mix(dev.queue.map(songOf).filter(Boolean)), auto = songs.filter((t) => t.auto)
+    const seeds = [...songs.filter((t) => !t.auto).slice(0, auto.length ? 2 : 3), ...auto].slice(0, 3).map(({ id, title, artist, duration }) => ({ id, title, artist, duration: duration || 0 }))
+    const job = this.sim = {}
+    job.done = post('similar', { seeds, have: dev.queue }).then((r) => { job.songs = r.songs }, (e) => { job.err = e.message })
+  },
+  async more() {
+    if (!this.last()) return render()
+    if (!this.sim || this.sim.err) this.find()
+    const job = this.wait = this.sim
+    render()
+    await job.done
+    if (this.wait !== job) return // something else was picked meanwhile
+    this.wait = this.sim = null
+    const add = (job.songs || []).filter((s) => !dev.queue.includes(s.id))
+    if (!add.length || !this.last()) { if (!add.length) toast(job.err || 'YouTube has no new similar songs'); return render() }
+    let old = dev.queue.filter((id) => dev.ext[id]?.auto).length + add.length - 100 // so it can play for days
+    dev.queue = dev.queue.filter((id) => !(old > 0 && dev.ext[id]?.auto && old--))
+    for (const s of add) dev.ext[s.id] = { ...s, codec: 'stream', rate: 48000, auto: true }
+    dev.index = dev.queue.length; dev.queue.push(...add.map((s) => s.id))
+    this.load()
+  },
   prev() { if (this.pos() > 3 || dev.index === 0) return this.seek(0); dev.index--; this.load() },
   seek(pos) { if (!audio.src) { dev.resume = pos; this.savePos(); tick() } else if (dev.transcoded) this.load(pos, true); else audio.currentTime = pos },
-  jump(i) { dev.index = i; this.load() },
+  jump(i) { if (!this.unplayed().length) dev.played = []; dev.index = i; this.load() },
   remove(i) { const cur = i === dev.index; dev.queue.splice(i, 1); if (i < dev.index) dev.index--; if (cur) { if (dev.index >= dev.queue.length) { dev.index = Math.max(0, dev.queue.length - 1); audio.pause() } else this.load() } render(true) },
-  clear() { dev.queue = []; dev.index = 0; dev.resume = 0; audio.pause(); audio.removeAttribute('src'); render(true) },
+  clear() { dev.queue = []; dev.index = 0; dev.resume = 0; dev.played = []; this.sim = this.wait = null; audio.pause(); audio.removeAttribute('src'); render(true) },
   volume(v) { audio.volume = Math.pow(v / 100, 2); localStorage.setItem('devVol', v) },
   repeat() { dev.repeat = { off: 'all', all: 'one', one: 'off' }[dev.repeat]; render() },
   shuffle() { dev.shuffle = !dev.shuffle; render() },
@@ -1025,10 +1108,14 @@ const device = {
   },
   playing() { return !audio.paused && !!audio.src },
 }
-audio.addEventListener('ended', () => { if (device.advance(false)) device.load(); else render() })
+audio.addEventListener('ended', () => { if (device.advance(false)) device.load(); else device.more() })
 audio.addEventListener('play', () => render())
 audio.addEventListener('pause', () => { device.savePos(); render() })
-audio.addEventListener('timeupdate', () => { if (Math.abs(device.pos() - (device.saved || 0)) >= 5) { device.saved = device.pos(); device.savePos() } })
+audio.addEventListener('timeupdate', () => {
+  if (Math.abs(device.pos() - (device.saved || 0)) < 5) return
+  device.saved = device.pos(); device.savePos()
+  if (!device.sim && device.playing() && device.last()) device.find() // ahead of time: no gap after the last song
+})
 window.addEventListener('pagehide', () => { if (audio.src) device.savePos() })
 // a blocked or removed video must not end a playlist: go on to the next song, but give up after three in a row
 let devSkipped = 0
@@ -1037,6 +1124,7 @@ audio.addEventListener('error', () => {
   if (!audio.getAttribute('src')) return
   const t = curTrack()
   if (t?.source && devSkipped < 2 && dev.queue.length > 1 && device.advance(true)) { devSkipped++; toast(`Skipped “${t.title}”: YouTube did not play it`); return device.load() }
+  if (t?.source && devSkipped < 2 && device.last()) { devSkipped++; return device.more() }
   devSkipped = 0
   toast(t?.source ? 'YouTube did not play that song' : 'This device cannot play that file')
 })
@@ -1056,10 +1144,11 @@ function mediaSession(t) {
 async function setOut(o) {
   closeMenu()
   if (o === out) return
+  device.sim = device.wait = null
   const wasPlaying = player().playing(), pos = player().pos()
   if (o === 'device' && spk?.queue?.length) {
     dev.queue = spk.queue.filter((id) => byId[id] || id.startsWith('yt:')); for (const id of dev.queue) if (!byId[id] && spk.ext?.[id]) dev.ext[id] = spk.ext[id]
-    dev.index = Math.max(0, dev.queue.indexOf(spk.queue[spk.index])); dev.repeat = spk.repeat; dev.shuffle = spk.shuffle
+    dev.index = Math.max(0, dev.queue.indexOf(spk.queue[spk.index])); dev.repeat = spk.repeat; dev.shuffle = spk.shuffle; dev.played = []
     if (wasPlaying) await speaker.cmd({ action: 'pause' })
     out = o; localStorage.setItem('out', o)
     if (wasPlaying) device.load(pos, true); else render(true)
@@ -1103,7 +1192,7 @@ document.addEventListener('keydown', (e) => {
   else if ((e.ctrlKey || e.metaKey) && e.key === 'ArrowLeft') player().prev()
 })
 
-let last = { id: null, playing: null, q: '' }
+let last = { id: null, playing: null, q: '', note: '' }
 // render updates the bar, the Now playing panel, and the open page when the song, the play state or the queue changed
 function render(force) {
   const t = curTrack(), p = player(), playing = p.playing()
@@ -1119,6 +1208,8 @@ function render(force) {
   $('#bNp').classList.toggle('act', npOpen)
   $('#bQueue').classList.toggle('act', view.tab === 'queue')
   const q = (out === 'speaker' ? spk?.queue || [] : dev.queue).join(',') + '|' + (out === 'speaker' ? spk?.index : dev.index)
+  const note = (out === 'speaker' ? spk?.finding : device.wait) ? 'Finding similar songs…' : out === 'speaker' && spk?.error ? '⚠ ' + spk.error : ''
+  if (note !== last.note) force = true // a new one shows, an old one goes away
   const changed = force || (t?.id || null) !== last.id || playing !== last.playing || q !== last.q
   if ((t?.id || null) !== last.id || force) {
     const lib = t && byId[t.id]
@@ -1128,9 +1219,9 @@ function render(force) {
     const c = $('#nowCover'); if (lib) c.src = cover(t.id); else if (t?.art) c.src = t.art; else c.removeAttribute('src')
     document.title = t ? `${t.title} • ${t.artist}` : 'Music'
   }
-  if (out === 'speaker' && spk?.error) $('#nowSub').innerHTML = `<span class="warn">⚠ ${esc(spk.error)}</span>`
+  if (note) $('#nowSub').innerHTML = `<span${note[0] === '⚠' ? ' class="warn"' : ''}>${esc(note)}</span>`
   if (changed) {
-    last = { id: t?.id || null, playing, q }
+    last = { id: t?.id || null, playing, q, note }
     renderNp(t)
     // redraw the open page (play buttons, the playing row) unless the person is typing or has a dialog open
     if (!$('#dlg').open && !location.hash.startsWith('#/upload') && document.activeElement?.tagName !== 'INPUT') {

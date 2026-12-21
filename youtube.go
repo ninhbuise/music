@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"os"
@@ -135,6 +136,87 @@ func youTubeList(ctx context.Context, link string) (*YouTubeList, error) {
 		return nil, fmt.Errorf("YouTube: %s", first(short(strings.TrimPrefix(stderr.String(), "ERROR: ")), err.Error()))
 	}
 	return readYouTube(b, limit)
+}
+
+// youTubeSearch finds the first n videos for some words (fewer: channels and live videos among them are left out).
+func youTubeSearch(ctx context.Context, q string, n int) (*YouTubeList, error) {
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	cmd, done := ytCmd(ctx, "--flat-playlist", "--no-warnings", "-J", "--", "ytsearch"+strconv.Itoa(n)+":"+q)
+	defer done()
+	b, err := cmd.Output()
+	if err != nil {
+		return nil, errors.New("YouTube search did not work, try again")
+	}
+	l, err := readYouTube(b, n)
+	if err != nil {
+		return nil, errors.New("nothing found on YouTube")
+	}
+	for i := range l.Songs {
+		l.Songs[i].Album = "" // it would be the search words
+	}
+	return l, nil
+}
+
+var ytHTTP = &http.Client{Timeout: 5 * time.Second}
+
+// youTubeSuggest completes what is being typed, like YouTube's own search box.
+func youTubeSuggest(ctx context.Context, q string) ([]string, error) {
+	req, err := http.NewRequestWithContext(ctx, "GET", "https://suggestqueries.google.com/complete/search?client=firefox&ds=yt&oe=utf8&q="+url.QueryEscape(q), nil)
+	if err != nil {
+		return nil, err
+	}
+	res, err := ytHTTP.Do(req)
+	if err != nil {
+		return nil, errors.New("YouTube does not answer")
+	}
+	defer res.Body.Close()
+	if res.StatusCode != 200 {
+		return nil, fmt.Errorf("YouTube suggestions: %s", res.Status)
+	}
+	return readSuggest(io.LimitReader(res.Body, 1<<20))
+}
+
+// readSuggest takes the words out of ["typed", ["one", "two"], …].
+func readSuggest(r io.Reader) ([]string, error) {
+	var parts []json.RawMessage
+	words := []string{}
+	if err := json.NewDecoder(r).Decode(&parts); err != nil || len(parts) < 2 || json.Unmarshal(parts[1], &words) != nil {
+		return nil, errors.New("YouTube's suggestions can't be read")
+	}
+	return words[:min(len(words), 10)], nil
+}
+
+// ytQuery is what was typed: one line, not too long.
+func ytQuery(r *http.Request) string {
+	q := []rune(strings.Join(strings.Fields(r.URL.Query().Get("q")), " "))
+	return string(q[:min(len(q), 150)])
+}
+
+func (a *App) YouTubeSearch(w http.ResponseWriter, r *http.Request) {
+	q := ytQuery(r)
+	if q == "" {
+		http.Error(w, "type something to search for", 400)
+		return
+	}
+	l, err := youTubeSearch(r.Context(), q, 15)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadGateway)
+		return
+	}
+	writeJSON(w, l)
+}
+
+func (a *App) YouTubeSuggest(w http.ResponseWriter, r *http.Request) {
+	words := []string{}
+	if q := ytQuery(r); q != "" {
+		var err error
+		if words, err = youTubeSuggest(r.Context(), q); err != nil {
+			http.Error(w, err.Error(), http.StatusBadGateway)
+			return
+		}
+	}
+	writeJSON(w, map[string]any{"words": words})
 }
 
 type ytEntry struct {
