@@ -19,7 +19,7 @@ const TOR_STATE = { downloading: 'Downloading', forcedDL: 'Downloading', metaDL:
 let tracks = [], byId = {}, albums = new Map(), artists = new Map(), scanning = false
 let out = localStorage.getItem('out') || 'speaker'
 let spk = null, spkAt = 0
-const dev = { queue: [], index: 0, repeat: 'off', shuffle: false, off: 0, transcoded: false, ext: {} }
+const dev = { queue: [], index: 0, repeat: 'off', shuffle: false, off: 0, transcoded: false, ext: {}, resume: 0 } // resume = where to go on after a reload
 // a queued song: a library file, or a stream (YouTube / Spotify) that only the queue knows
 const songOf = (id) => byId[id] || dev.ext[id] || spk?.ext?.[id]
 const audio = $('#audio')
@@ -977,6 +977,7 @@ const device = {
   load(at = 0, autoplay = true) {
     const t = songOf(dev.queue[dev.index])
     if (!t) { audio.removeAttribute('src'); audio.load(); render(); return }
+    dev.resume = 0
     dev.transcoded = !canPlay(t)
     dev.off = dev.transcoded ? at : 0
     audio.src = t.source ? `${API}youtube/${t.id.slice(3)}${at > 0 ? '?t=' + at.toFixed(2) : ''}` : `${API}stream/${t.id}${dev.transcoded ? '?flac=1' + (at > 0 ? '&t=' + at.toFixed(2) : '') : ''}`
@@ -998,7 +999,7 @@ const device = {
     return true
   },
   nextUp(ids) { if (!dev.queue.length) return this.play(ids, 0); dev.queue.splice(dev.index + 1, 0, ...ids); render(true) },
-  toggle() { if (!audio.src && dev.queue.length) return this.load(); audio.paused ? audio.play().catch((e) => toast(e.message)) : audio.pause() },
+  toggle() { if (!audio.src && dev.queue.length) return this.load(dev.resume); audio.paused ? audio.play().catch((e) => toast(e.message)) : audio.pause() },
   advance(user) {
     if (!dev.queue.length) return false
     if (dev.repeat === 'one' && !user) return true
@@ -1009,19 +1010,26 @@ const device = {
   },
   next() { if (this.advance(true)) this.load() },
   prev() { if (this.pos() > 3 || dev.index === 0) return this.seek(0); dev.index--; this.load() },
-  seek(pos) { if (dev.transcoded) this.load(pos, true); else audio.currentTime = pos },
+  seek(pos) { if (!audio.src) { dev.resume = pos; this.savePos(); tick() } else if (dev.transcoded) this.load(pos, true); else audio.currentTime = pos },
   jump(i) { dev.index = i; this.load() },
   remove(i) { const cur = i === dev.index; dev.queue.splice(i, 1); if (i < dev.index) dev.index--; if (cur) { if (dev.index >= dev.queue.length) { dev.index = Math.max(0, dev.queue.length - 1); audio.pause() } else this.load() } render(true) },
-  clear() { dev.queue = []; dev.index = 0; audio.pause(); audio.removeAttribute('src'); render(true) },
+  clear() { dev.queue = []; dev.index = 0; dev.resume = 0; audio.pause(); audio.removeAttribute('src'); render(true) },
   volume(v) { audio.volume = Math.pow(v / 100, 2); localStorage.setItem('devVol', v) },
   repeat() { dev.repeat = { off: 'all', all: 'one', one: 'off' }[dev.repeat]; render() },
   shuffle() { dev.shuffle = !dev.shuffle; render() },
-  pos() { return dev.off + (audio.currentTime || 0) },
+  pos() { return audio.src ? dev.off + (audio.currentTime || 0) : dev.resume },
+  // the position is kept with the song it belongs to, so a reload goes on from there
+  savePos() {
+    if (audio.src && !audio.readyState) return // still loading: it would say 0
+    try { localStorage.setItem('devPos', JSON.stringify({ id: dev.queue[dev.index], pos: this.pos() })) } catch {}
+  },
   playing() { return !audio.paused && !!audio.src },
 }
 audio.addEventListener('ended', () => { if (device.advance(false)) device.load(); else render() })
 audio.addEventListener('play', () => render())
-audio.addEventListener('pause', () => render())
+audio.addEventListener('pause', () => { device.savePos(); render() })
+audio.addEventListener('timeupdate', () => { if (Math.abs(device.pos() - (device.saved || 0)) >= 5) { device.saved = device.pos(); device.savePos() } })
+window.addEventListener('pagehide', () => { if (audio.src) device.savePos() })
 // a blocked or removed video must not end a playlist: go on to the next song, but give up after three in a row
 let devSkipped = 0
 audio.addEventListener('playing', () => { devSkipped = 0 })
@@ -1196,6 +1204,7 @@ async function start() {
   try { Object.assign(dev, JSON.parse(localStorage.getItem('dev') || '{}')) } catch {}
   await Promise.all([loadLibrary(), pollSpeaker()])
   dev.queue = dev.queue.filter((id) => songOf(id)); if (dev.index >= dev.queue.length) dev.index = 0
+  try { const p = JSON.parse(localStorage.getItem('devPos')); if (p && p.id === dev.queue[dev.index] && !audio.src) dev.resume = p.pos || 0 } catch {}
   device.volume(+(localStorage.getItem('devVol') ?? 80))
   $('#vol').value = out === 'speaker' ? (spk?.volume ?? 60) : (localStorage.getItem('devVol') ?? 80); fill($('#vol'))
   if (out === 'device' && dev.queue.length) mediaSession(songOf(dev.queue[dev.index]))
